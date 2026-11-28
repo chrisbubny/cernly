@@ -249,7 +249,7 @@ export default function FindingsPage({ report, pageSize }) {
       {/* Section header */}
       <Text style={S.apSectionTitle}>Detailed Findings</Text>
       <Text style={S.apSectionSub}>
-        {totalCount} finding{totalCount !== 1 ? 's' : ''} across {activeCats.length} categor{activeCats.length !== 1 ? 'ies' : 'y'} · severity-ordered within each category
+        {totalCount} finding{totalCount !== 1 ? 's' : ''} on the scanned page across {activeCats.length} categor{activeCats.length !== 1 ? 'ies' : 'y'} · severity-ordered within each category
       </Text>
 
       {/* Category sections */}

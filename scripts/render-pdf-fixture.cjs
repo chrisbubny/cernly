@@ -89,9 +89,9 @@ const fixtureReport = {
   },
   assessment: {
     headline: 'Critical performance and accessibility barriers are limiting reach',
-    summary: 'Your site scores well on SEO and security fundamentals, but render-blocking resources and unoptimised images are causing significant load delays that hurt user retention and conversion. Fourteen accessibility violations are preventing users with assistive technologies from completing key workflows.',
+    summary: 'This page scores well on SEO and security fundamentals, but render-blocking resources and unoptimised images are causing significant load delays that hurt user retention and conversion. Fourteen accessibility violations are preventing users with assistive technologies from completing key workflows.',
     strengths: [
-      { area: 'SEO',      finding: 'Strong meta structure and semantic headings', evidence: 'All pages have unique title tags and meta descriptions' },
+      { area: 'SEO',      finding: 'Strong meta structure and semantic headings', evidence: 'The scanned page has a unique title tag and meta description' },
       { area: 'Security', finding: 'Valid SSL certificate with HSTS header present', evidence: 'TLS 1.3, HSTS max-age 31536000' },
     ],
     concerns: [
@@ -101,7 +101,7 @@ const fixtureReport = {
     ],
     top_opportunity: {
       title: 'Eliminate render-blocking resources to cut page load by ~40%',
-      rationale: 'Moving three synchronous scripts to deferred loading would shave approximately 2.4 seconds from the initial page render on mobile, improving both user experience and Core Web Vitals ranking signals.',
+      rationale: 'Moving three synchronous scripts to deferred loading would shave approximately 2.4 seconds from the initial page render on mobile, improving user experience and the LCP and TBT lab metrics.',
       recommendation_fingerprints: ['performance-render-blocking'],
     },
     next_steps: null,
@@ -125,7 +125,7 @@ const fixtureReport = {
       items: [] },
     { fingerprintId: 'lh:unused-javascript',        severity: 'warning',  area: 'Performance', source: 'lighthouse',
       message: 'Remove unused JavaScript — potential savings: 148 KiB',
-      description: '148 KiB of JavaScript is downloaded on every page load but never executed. This represents dead code from retired features.',
+      description: '148 KiB of JavaScript is downloaded when this page loads but never executed. This represents dead code from retired features.',
       items: [{ url: '/js/app.bundle.js', totalBytes: 97000, label: 'app.bundle.js — 97 KiB unused' }, { url: '/vendor/legacy-polyfills.js', totalBytes: 51000, label: 'legacy-polyfills.js — 51 KiB unused' }] },
     { fingerprintId: 'lh:largest-contentful-paint', severity: 'warning',  area: 'Performance', source: 'lighthouse',
       message: 'Largest Contentful Paint — 4.8 s (target < 2.5 s)',
@@ -247,7 +247,7 @@ const fixtureReport = {
       items: [] },
     { fingerprintId: 'a11y:skip-link',              severity: 'warning',  area: 'Accessibility', source: 'a11y',
       message: 'No skip navigation link provided',
-      description: 'Keyboard users must tab through all navigation links on every page before reaching the main content. A "Skip to main content" link at the top of the page would address this. Relates to WCAG 2.1 AA 2.4.1 Bypass Blocks.',
+      description: 'Keyboard users must tab through all navigation links on this page before reaching the main content. A "Skip to main content" link at the top of the page would address this. Relates to WCAG 2.1 AA 2.4.1 Bypass Blocks.',
       items: [] },
     { fingerprintId: 'a11y:focus-visible',          severity: 'warning',  area: 'Accessibility', source: 'a11y',
       message: 'Focus indicator is not visible on interactive elements',
@@ -292,7 +292,7 @@ const fixtureReport = {
     {
       fingerprint: 'accessibility-missing-alt-text', title: 'Add alt text to all informative images — 11 images affected',
       category: 'Accessibility', priority: 'critical',
-      what_we_found: '11 images across the site have no alt attribute, making them invisible to screen readers and failing WCAG 2.1 AA Success Criterion 1.1.1.',
+      what_we_found: '11 images on the scanned page have no alt attribute, making them invisible to screen readers and failing WCAG 2.1 AA Success Criterion 1.1.1.',
       actions: ['Add descriptive alt text to all informative images', 'Use alt="" for purely decorative images', 'Avoid redundant phrases like "image of" or "photo of"', 'Review and update CMS media library alt text fields'],
       supporting_findings: [{ fingerprintId: 'a11y:image-alt', severity: 'critical', area: 'Accessibility', source: 'a11y', items: [], message: 'Images missing alt attributes', description: 'WCAG 2.1 AA 1.1.1 Non-text Content' }, { fingerprintId: 'seo:meta-alt', severity: 'warning', area: 'SEO', source: 'seo', items: [], message: 'Missing image alt text affects SEO', description: 'Alt text contributes to image indexing.' }],
       finding_fingerprints: ['a11y:image-alt', 'seo:meta-alt'],
@@ -308,7 +308,7 @@ const fixtureReport = {
     {
       fingerprint: 'performance-javascript-unused', title: 'Remove or defer unused JavaScript (148 KiB savings)',
       category: 'Performance', priority: 'high',
-      what_we_found: '148 KiB of JavaScript is downloaded on every page load but never executed. This represents dead code from retired features.',
+      what_we_found: '148 KiB of JavaScript is downloaded when this page loads but never executed. This represents dead code from retired features.',
       actions: ['Run a coverage audit in Chrome DevTools to identify unused code', 'Enable tree shaking in your bundler configuration', 'Split large bundles with dynamic import() for route-level code splitting'],
       supporting_findings: [{ fingerprintId: 'lh:unused-javascript', severity: 'warning', area: 'Performance', source: 'lighthouse', items: [], message: 'Remove unused JavaScript', description: 'Potential savings: 148 KiB' }],
       finding_fingerprints: ['lh:unused-javascript'],
@@ -389,10 +389,10 @@ const fixtureFailedLighthouse = {
   recommendations: fixtureReport.recommendations.filter(r => r.category !== 'Performance'),
   assessment: {
     headline: 'Performance data unavailable — accessibility and security issues detected',
-    summary: 'The Performance analyzer timed out during this scan and could not collect Core Web Vitals data. The SEO, Security, and Accessibility analyzers completed successfully. Address the security cipher suite vulnerabilities and accessibility form-label issues as a priority while the performance analysis is retried.',
+    summary: 'The Performance analyzer timed out during this scan and could not collect lab performance metrics. The SEO, Security, and Accessibility analyzers completed successfully. Address the security cipher suite vulnerabilities and accessibility form-label issues as a priority while the performance analysis is retried.',
     // Strengths from analyzers that completed — no Performance claims
     strengths: [
-      { area: 'SEO',      finding: 'Strong meta structure and semantic headings', evidence: 'All pages have unique title tags and meta descriptions' },
+      { area: 'SEO',      finding: 'Strong meta structure and semantic headings', evidence: 'The scanned page has a unique title tag and meta description' },
       { area: 'Security', finding: 'Valid SSL certificate with HSTS header present', evidence: 'TLS 1.3, HSTS max-age 31536000' },
     ],
     // Only concerns from analyzers that completed (SEO, Security, Accessibility)

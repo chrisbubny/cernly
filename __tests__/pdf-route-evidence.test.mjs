@@ -4,17 +4,17 @@
 import { mock, test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-let report, recs, recsError, rendered, html, errors;
+let report, recs, recsError, rendered, html, errors, viewer, subscription, validSession, calls;
 
-mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: null }) } });
+mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: viewer }) } });
 mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
-  getReport: async () => structuredClone(report),
-  getReportBySlug: async () => structuredClone(report),
-  getUserSubscription: async () => null,
-  getRecommendationsByReport: async () => { if (recsError) throw new Error('db down'); return structuredClone(recs); },
+  getReport: async id => { calls.getReport.push(id); return structuredClone(report); },
+  getReportBySlug: async slug => { calls.getReportBySlug.push(slug); return report && structuredClone(report); },
+  getUserSubscription: async uid => { calls.getUserSubscription.push(uid); return subscription; },
+  getRecommendationsByReport: async id => { calls.recs.push(id); if (recsError) throw new Error('db down'); return structuredClone(recs); },
 } });
 mock.module(new URL('../lib/stripe-session.js', import.meta.url).href, { namedExports: {
-  isValidPaidStripeSession: async () => false,
+  isValidPaidStripeSession: async (sid, slug, id) => { calls.session.push([sid, slug, id]); return validSession; },
 } });
 // ReportPDF.js is JSX; replace it with a stub that records the props the route
 // would render with. renderToBuffer returns bytes without running layout.
@@ -32,9 +32,9 @@ mock.module(new URL('../lib/proxy-fetch.js', import.meta.url).href, { namedExpor
 
 const route = await import('../app/api/report/[slug]/pdf/route.js');
 const { runA11yCheck } = await import('../lib/analyzers/a11y.js');
-const { buildEvidence, evidenceDisplay } = await import('../app/api/report/[slug]/pdf/evidence.js');
+const { buildEvidence, evidenceDisplay, EVIDENCE_ITEM_LIMIT } = await import('../app/api/report/[slug]/pdf/evidence.js');
 
-const call = () => route.GET(new Request('https://cernly.test/api/report/abc/pdf'), { params: { slug: 'abc' } });
+const call = (slug = 'abc', qs = '') => route.GET(new Request(`https://cernly.test/api/report/${slug}/pdf${qs}`), { params: { slug } });
 
 beforeEach(() => {
   report = {
@@ -45,6 +45,8 @@ beforeEach(() => {
   };
   recs = [{ fingerprint: 'accessibility-missing-alt-text', category: 'Accessibility', actions: ['Add alt'], finding_fingerprints: ['a11y:images_missing_alt'] }];
   recsError = false; rendered = null; html = '';
+  viewer = null; subscription = null; validSession = false;
+  calls = { getReport: [], getReportBySlug: [], getUserSubscription: [], recs: [], session: [] };
   errors = [];
   mock.method(console, 'error', (...a) => errors.push(a.join(' ')));
 });
@@ -71,6 +73,58 @@ test('PDF route access gate is unchanged: unpaid, anonymous, no session → 403 
   const res = await call();
   assert.equal(res.status, 403);
   assert.equal(rendered, null);
+  assert.deepEqual(calls.recs, [], 'recommendations are never queried for a denied request');
+});
+
+// Entitlement matrix — mirrors the gate in route.js (unchanged from main).
+const GATE = [
+  // [name, setup, expectedStatus]
+  ['paid report, anonymous',                       () => { report.paid = true; }, 200],
+  ['paid report, other signed-in user',             () => { report.paid = true; viewer = 'u2'; }, 200],
+  ['owner with Pro subscription',                   () => { report.paid = false; viewer = 'u1'; subscription = { status: 'active' }; }, 200],
+  ['owner without Pro, no session',                 () => { report.paid = false; viewer = 'u1'; }, 403],
+  ['owner without Pro, valid session',              () => { report.paid = false; viewer = 'u1'; validSession = true; }, 200, '?session_id=cs_ok'],
+  ['owner without Pro, invalid session',            () => { report.paid = false; viewer = 'u1'; }, 403, '?session_id=cs_bad'],
+  ['non-owner signed in, no session',               () => { report.paid = false; viewer = 'u2'; subscription = { status: 'active' }; }, 403],
+  ['non-owner, valid session',                      () => { report.paid = false; viewer = 'u2'; validSession = true; }, 200, '?session_id=cs_ok'],
+  ['anonymous, invalid session',                    () => { report.paid = false; }, 403, '?session_id=cs_bad'],
+];
+for (const [name, setup, status, qs = ''] of GATE) {
+  test(`entitlement: ${name} → ${status}`, async () => {
+    setup();
+    const res = await call('abc', qs);
+    assert.equal(res.status, status);
+    if (status === 200) {
+      assert.deepEqual(calls.recs, [7], 'recommendations scoped to the requested report id only');
+      assert.deepEqual(rendered.report.recommendations, recs);
+    } else {
+      assert.equal(rendered, null);
+      assert.deepEqual(calls.recs, [], 'no recommendation query when denied');
+    }
+    if (qs) assert.deepEqual(calls.session, [[qs.split('=')[1], 'abc', 7]], 'session validated against this report');
+    if (status === 403) assert.equal((await res.json()).purchaseRequired, true);
+  });
+}
+
+test('non-owner Pro subscription is never consulted (subscription is owner-only)', async () => {
+  report.paid = false; viewer = 'u2'; subscription = { status: 'active' };
+  await call();
+  assert.deepEqual(calls.getUserSubscription, []);
+});
+
+test('unknown slug → 404 before any recommendation query', async () => {
+  report = null;
+  const res = await call('missing');
+  assert.equal(res.status, 404);
+  assert.deepEqual(calls.recs, []);
+});
+
+test('legacy numeric id resolves via getReport; recommendations use the resolved report id', async () => {
+  report.id = 42;
+  const res = await call('42');
+  assert.equal(res.status, 200);
+  assert.deepEqual(calls.getReport, ['42']);
+  assert.deepEqual(calls.recs, [42]);
 });
 
 const img = src => `<img src="${src}">`;
@@ -86,7 +140,7 @@ test('11 missing-alt images (6 with paths, 5 inline): analyzer keeps all 6 paths
 
   const { rows, note } = buildEvidence(finding);
   assert.deepEqual(rows.map(r => r.text), paths, 'PDF lists every stored path — no presentation cap');
-  assert.match(note, /^6 of 11 detected elements listed\./);
+  assert.equal(note, '6 of 11 detected elements listed. The other 5 had no recorded source path (for example, inline images).');
   assert.ok(!rows.some(r => /more/i.test(r.text)), 'no fabricated "N more" row');
 });
 
@@ -94,11 +148,11 @@ test('Above the analyzer cap: 25 images → 20 stored, PDF lists 20 and disclose
   html = `<html lang="en"><body>${Array.from({ length: 25 }, (_, i) => img(`/img-${i}.jpg`)).join('')}</body></html>`;
   const { issues } = await runA11yCheck('https://site.test');
   const finding = issues.find(i => i.checkId === 'images_missing_alt');
-  assert.equal(finding.items.length, 20, 'documents the existing analyzer storage cap (lib/analyzers/a11y.js)');
+  assert.equal(finding.items.length, EVIDENCE_ITEM_LIMIT, 'disclosed limit matches the a11y analyzer storage cap');
   assert.equal(finding.totalDetected, 25);
   const { rows, note } = buildEvidence(finding);
   assert.equal(rows.length, 20);
-  assert.match(note, /^20 of 25 detected elements listed\./);
+  assert.equal(note, '20 of 25 detected elements listed. The scan records up to 20 elements per finding.');
 });
 
 test('All missing-alt images inline: no rows invented, count disclosed', async () => {

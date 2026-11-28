@@ -309,9 +309,9 @@ export const S = StyleSheet.create({
     gap: 5,
   },
   strengthBullet: {
-    fontSize: 8,
-    color: COLORS.scoreGood,
-    marginTop: 1,
+    width: 8,
+    height: 8,
+    marginTop: 2.5,
     flexShrink: 0,
   },
   concernBullet: {

@@ -87,6 +87,27 @@ async function pages(report) {
   assert.match(all, /Analyzer Status Coverage/, 'Methodology table header present');
   assert.doesNotMatch(all, /Status Time Coverage/, 'no Time column when no durations are recorded');
   ok('main fixture: full narrative, every stored image path listed, byte sizes rendered');
+
+  // Copy corrections
+  assert.match(p[0], /Single-page scan · Assessment generated/, 'cover states single-page scope');
+  assert.doesNotMatch(all, /✓/, 'no unsupported checkmark glyph in text layer (vector icon used)');
+  assert.match(all, /findings on the scanned page across 4 categories/);
+  assert.doesNotMatch(all, /Composite of Core Web Vitals/, 'TBT no longer called a Core Web Vital');
+  assert.match(all, /TBT is a lab metric related to responsiveness, not a Core Web Vital/);
+  assert.match(all, /does not measure the third, Interaction to Next Paint \(INP\)/);
+  assert.match(all, /Element-level evidence is limited to 20 affected elements per finding/);
+  assert.match(all, /6 of 11 detected elements listed\. The other 5 had no recorded source path/);
+  ok('copy: single-page scope, CWV vs lab metrics, 20-item evidence limit, vector check');
+}
+{
+  const buf = await renderToBuffer(React.createElement(ReportPDF, { report: fixtures.fixtureA4, size: resolvePageSize('a4') }));
+  const file = path.join(tmp, 'a4.pdf'); fs.writeFileSync(file, buf);
+  const info = execFileSync('pdfinfo', [file], { encoding: 'utf8' });
+  assert.match(info, /Page size:\s+595\.\d* x 841\.\d* pts \(A4\)/, 'A4 page size');
+  const letter = path.join(tmp, 'letter.pdf');
+  fs.writeFileSync(letter, await renderToBuffer(React.createElement(ReportPDF, { report: fixtures.fixtureReport, size: resolvePageSize('letter') })));
+  assert.match(execFileSync('pdfinfo', [letter], { encoding: 'utf8' }), /Page size:\s+612 x 792 pts \(letter\)/, 'Letter page size');
+  ok('Letter and A4 render through production ReportPDF with correct page sizes');
 }
 {
   const unpartialNoAssess = await pages(fixtures.fixtureNoAssessment);

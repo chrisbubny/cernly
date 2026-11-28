@@ -21,6 +21,7 @@
  */
 import React from 'react';
 import { Page, View, Text } from '@react-pdf/renderer';
+import { EVIDENCE_ITEM_LIMIT } from '../evidence.js';
 import { S, COLORS, scoreColor } from './styles.js';
 
 function getDomain(url) {
@@ -56,7 +57,7 @@ const ANALYZER_CONFIG = [
     key:      'lighthouse',
     scoreKey: 'performance',
     name:     'Performance',
-    desc:     'Google PageSpeed Insights API (mobile simulation), Core Web Vitals, resource loading, rendering performance',
+    desc:     'Google PageSpeed Insights API (Lighthouse lab run, simulated mobile): lab performance metrics, resource loading, rendering',
   },
   {
     key:      'seo',
@@ -119,7 +120,7 @@ const SCORE_DEFS = [
   {
     name:  'Performance',
     range: '0 – 100',
-    desc:  'Composite of Core Web Vitals (LCP, TBT, CLS), time-to-interactive, and resource efficiency. Scored by Google PageSpeed Insights on a mobile device simulation.',
+    desc:  'Lighthouse performance score from one lab run on a simulated mobile device, weighting five lab metrics: First Contentful Paint, Speed Index, Largest Contentful Paint (LCP), Total Blocking Time (TBT) and Cumulative Layout Shift (CLS).',
   },
   {
     name:  'SEO',
@@ -236,7 +237,8 @@ export default function MethodologyPage({ report, pageSize }) {
           'This scan checked a single URL at one point in time. Dynamic content, authenticated pages, and other URLs on the same domain were not evaluated.',
           'Automated tools cannot detect all accessibility issues. This report does not constitute a WCAG compliance certification or legal accessibility assessment.',
           'The Security score reflects surface-level header and certificate checks only. This is not a comprehensive security audit, vulnerability assessment, or penetration test.',
-          'Performance results are based on a simulated mobile network and device. Real-user performance varies by device, location, and network conditions.',
+          'Performance results are lab measurements from a simulated mobile network and device, not real-user (field) data, which Cernly does not collect. Core Web Vitals are assessed on field data: this report includes lab values for two of them (LCP, CLS) and does not measure the third, Interaction to Next Paint (INP). TBT is a lab metric related to responsiveness, not a Core Web Vital.',
+          `Element-level evidence is limited to ${EVIDENCE_ITEM_LIMIT} affected elements per finding. Where more were detected, the finding states the total; elements without a source path, such as inline images, cannot be listed.`,
           'Some findings may not apply if content, server configuration, or third-party dependencies have changed since the scan was run.',
           'A finding\'s severity reflects technical risk, not necessarily the effort required to fix it. Consult your development team for accurate remediation estimates.',
         ].map((text, i) => (

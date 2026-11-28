@@ -11,6 +11,14 @@
  * Nothing here caps, invents, or summarises items.
  */
 
+/**
+ * Per-finding evidence collection limit applied by the analyzers when they
+ * store items (a11y.js, seo.js, lighthouse.js, lighthouse-evidence.js,
+ * insight-evidence.js all keep at most 20). Used only for disclosure text;
+ * __tests__/pdf-route-evidence.test.mjs asserts it matches the a11y analyzer.
+ */
+export const EVIDENCE_ITEM_LIMIT = 20;
+
 export function truncateUrl(url, maxLen = 70) {
   if (!url || url.length <= maxLen) return url;
   return url.slice(0, 32) + '…' + url.slice(-(maxLen - 33));
@@ -43,9 +51,13 @@ export function evidenceDisplay(item) {
 export function evidenceCoverageNote(finding, shown) {
   const total = Number.isFinite(finding?.totalDetected) ? finding.totalDetected : null;
   if (total != null && total > shown) {
-    return shown > 0
-      ? `${shown} of ${total} detected elements listed. The rest had no recorded source path or exceeded the scan's per-finding evidence limit.`
-      : `${total} element${total === 1 ? '' : 's'} detected; no source paths were recorded for ${total === 1 ? 'it' : 'them'}.`;
+    if (shown === 0) {
+      return `${total} element${total === 1 ? '' : 's'} detected; no source paths were recorded for ${total === 1 ? 'it' : 'them'}.`;
+    }
+    const atLimit = (finding.items?.length ?? 0) >= EVIDENCE_ITEM_LIMIT;
+    return atLimit
+      ? `${shown} of ${total} detected elements listed. The scan records up to ${EVIDENCE_ITEM_LIMIT} elements per finding.`
+      : `${shown} of ${total} detected elements listed. The other ${total - shown} had no recorded source path (for example, inline images).`;
   }
   if (finding?.evidenceTruncated && shown > 0) {
     return finding.evidenceLimitations || 'Evidence is partial: the scan capped the number of recorded items.';

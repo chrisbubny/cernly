@@ -11,7 +11,7 @@
  *   - All sections are null-safe; missing data is omitted cleanly
  */
 import React from 'react';
-import { Page, View, Text } from '@react-pdf/renderer';
+import { Page, View, Text, Svg, Path } from '@react-pdf/renderer';
 import {
   S,
   COLORS,
@@ -57,7 +57,10 @@ function BulletList({ items, bulletStyle, textStyle, limit = 3 }) {
               : item?.finding || item?.text || String(item));
         return (
           <View key={i} style={S.strengthItem}>
-            <Text style={bulletStyle}>✓</Text>
+            {/* Vector check: the embedded Inter subset has no U+2713 glyph */}
+            <Svg style={bulletStyle} width={8} height={8} viewBox="0 0 12 12">
+              <Path d="M2 6.5 L5 9.5 L10 2.5" stroke={COLORS.scoreGood} strokeWidth={1.8} fill="none" strokeLinecap="round" strokeLinejoin="round" />
+            </Svg>
             <Text style={S.strengthItemText}>{text}</Text>
           </View>
         );
@@ -153,9 +156,9 @@ export default function CoverPage({ report, pageSize }) {
         <Text style={S.reportUrl}>{url}</Text>
       </View>
       {dateStr ? (
-        <Text style={[S.reportDate, { marginBottom: 18 }]}>Assessment generated {dateStr}</Text>
+        <Text style={[S.reportDate, { marginBottom: 18 }]}>Single-page scan · Assessment generated {dateStr}</Text>
       ) : (
-        <View style={{ marginBottom: 18 }} />
+        <Text style={[S.reportDate, { marginBottom: 18 }]}>Single-page scan</Text>
       )}
 
       {/* ── Score tiles ── */}
