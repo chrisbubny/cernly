@@ -6,7 +6,8 @@ import { useParams, useSearchParams, useRouter } from 'next/navigation';
 import { useClerk } from '@clerk/nextjs';
 import { compareScans, selectComparisonPair } from '@/lib/comparison';
 import { buildPriorityTasks, getImpact } from '@/lib/priority-tasks';
-import { buildRecMap, resolveIssueRec } from '@/lib/rec-map';
+import { buildRecMap, resolveIssueRec, resolveTaskWorkItem, workItemKey } from '@/lib/rec-map';
+import { FIX_STATUSES, effectiveStatusKey, tallyActionPlanStatuses } from '@/lib/fix-status';
 import { buildAskDrawerContext, buildAskRequestBody } from '@/lib/ask-context';
 import GuidedFix from './GuidedFix';
 import AffectedElements from './AffectedElements';
@@ -264,16 +265,7 @@ function getContextualGuidance(issue, rec) {
   return { whatWeFound, whyItMatters, howToFix, howToVerify, hasGuidance };
 }
 
-/* Status config for fix lifecycle */
-const FIX_STATUSES = {
-  open:           { label: 'Open',                    color: '#efa642', bg: '#fff8ee' },
-  in_progress:    { label: 'In progress',             color: '#3687fa', bg: '#eef5ff' },
-  verify:         { label: 'Awaiting verification',   color: '#7948f6', bg: '#f1edff' },
-  fixed:          { label: 'Likely resolved',         color: '#19b987', bg: '#edf9f4' },
-  still_open:     { label: 'Still detected',          color: '#ef6473', bg: '#fff0f2' },
-  dismissed:      { label: 'Dismissed',               color: '#b0b4c8', bg: '#f4f5fb' },
-  unable_verify:  { label: 'Unable to verify',        color: '#83899c', bg: '#f4f5fb' },
-};
+/* Status config for fix lifecycle: FIX_STATUSES, effectiveStatusKey — lib/fix-status.js */
 
 const EVIDENCE_SOURCE = {
   perf: 'Lighthouse', performance: 'Lighthouse', lcp: 'Lighthouse', cls: 'Lighthouse',
@@ -317,16 +309,10 @@ function FixCard({ issue, n, impact, rec, workItem, onStatusChange, onAskCernly,
   const persistedStatus = workItem?.userStatus || 'open';
   const verifiedStatus  = workItem?.verifiedStatus || null;
 
-  // Map verified_status from server to display FIX_STATUS key
-  const effectiveStatusKey = (() => {
-    if (verifiedStatus === 'likely_resolved')    return 'fixed';
-    if (verifiedStatus === 'still_detected')     return 'still_open';
-    if (verifiedStatus === 'partially_resolved') return 'still_open';
-    if (verifiedStatus === 'unable_to_verify')   return 'unable_verify';
-    return persistedStatus; // user's own workflow status
-  })();
+  // Map verified_status from server to display FIX_STATUS key (lib/fix-status.js)
+  const statusKey = effectiveStatusKey(verifiedStatus, persistedStatus);
 
-  const st = FIX_STATUSES[effectiveStatusKey] || FIX_STATUSES.open;
+  const st = FIX_STATUSES[statusKey] || FIX_STATUSES.open;
   const evidenceKey = (issue.source || issue.area || '').toLowerCase();
   const evidence = EVIDENCE_SOURCE[evidenceKey] || (issue.source ? issue.source.toUpperCase() : 'Audit');
   const KNOWN_CATS = new Set(['Performance', 'SEO', 'Security', 'Accessibility']);
@@ -397,7 +383,7 @@ function FixCard({ issue, n, impact, rec, workItem, onStatusChange, onAskCernly,
             )}
           </span>
           {/* Non-default status — subdued text, hidden when Open */}
-          {effectiveStatusKey !== 'open' && (
+          {statusKey !== 'open' && (
             <span style={{ fontSize: 11, color: '#8899b5', fontWeight: 500,
               whiteSpace: 'nowrap' }}>{st.label}</span>
           )}
@@ -1503,7 +1489,7 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
     if (!report?.url) return;
     // Use rec fingerprint when available (action plan tasks); fall back to finding fingerprint.
     // This ensures work items are stored under the same key used by Guided Fix.
-    const fingerprint = issue._recFingerprint || issue.fingerprintId || issue.fingerprint || '';
+    const fingerprint = workItemKey(issue);
     if (!fingerprint) return;
 
     // Optimistic update
@@ -2384,19 +2370,7 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
         </p>
         {/* Work-item status tally — only when there are tracked items */}
         {(() => {
-          const counts = { open: 0, in_progress: 0, verify: 0, fixed: 0, still_open: 0, unable_verify: 0 };
-          priorities.forEach(issue => {
-            const fp = issue.fingerprintId || issue.fingerprint || '';
-            const wi = workItems[fp];
-            const vs = wi?.verifiedStatus;
-            const us = wi?.userStatus || 'open';
-            let key;
-            if (vs === 'likely_resolved')    key = 'fixed';
-            else if (vs === 'still_detected' || vs === 'partially_resolved') key = 'still_open';
-            else if (vs === 'unable_to_verify') key = 'unable_verify';
-            else key = us;
-            if (counts[key] !== undefined) counts[key]++;
-          });
+          const counts = tallyActionPlanStatuses(priorities, workItems);
           const active = Object.entries(counts).filter(([, v]) => v > 0);
           if (active.length === 0 || !workItemsLoaded) return null;
           return (
@@ -2494,29 +2468,8 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
           // For ungrouped findings, fall back to the recMap lookup by fingerprint.
           const fp  = issue.fingerprintId || issue.fingerprint || '';
           const matchedRec = resolveIssueRec(recMap, issue, { preferResolved: true });
-          // Work item is keyed by rec fingerprint (from DB) — use _recFingerprint when available.
-          const wiKey = issue._recFingerprint || fp;
-          const workItem = workItems[wiKey] || (() => {
-            // Legacy fallback: check all supporting finding fingerprints and pick the
-            // most conservative (least-committed) status. This prevents a 'verify'
-            // status on one finding from hiding 'in_progress' work on another.
-            // Status order (most work remaining = lowest index = wins):
-            //   in_progress=0, open=1, verify=2, dismissed=3
-            const STATUS_CONSERVATISM = { in_progress: 0, open: 1, verify: 2, dismissed: 3 };
-            if (issue._rec && Array.isArray(issue._rec.finding_fingerprints)) {
-              let best = null;
-              for (const sfp of issue._rec.finding_fingerprints) {
-                const wi = workItems[sfp];
-                if (!wi) continue;
-                if (!best) { best = wi; continue; }
-                const curRank = STATUS_CONSERVATISM[wi.userStatus]   ?? 99;
-                const bestRank = STATUS_CONSERVATISM[best.userStatus] ?? 99;
-                if (curRank < bestRank) best = wi;
-              }
-              return best;
-            }
-            return null;
-          })();
+          // Work item keyed by rec fingerprint, with the legacy finding-keyed fallback (lib/rec-map.js).
+          const workItem = resolveTaskWorkItem(issue, workItems);
           return (
             <FixCard key={i} issue={issue} n={i + 1} impact={getImpact(issue, i)}
               rec={matchedRec}
