@@ -1,164 +1,91 @@
 /**
- * Regression tests: GuidedFix issue identity threading.
+ * Regression tests: Guided Fix issue identity threading.
  *
- * These tests verify the structural fix that ensures the selected issue remains
- * the authoritative context throughout the GuidedFix workflow.
+ * The selected issue must stay the authoritative context throughout Guided Fix:
+ * the drawer heading, the Ask scope, and the guide-plan focus.
  *
- * Run with: node __tests__/guided-fix-rec-identity.mjs
+ * Converted 2026-11-29 (Phase 0). The previous version only searched source
+ * text. Behavior is now exercised through production code:
+ *   B1  GuidedFix.js rendered with react-dom/server (real component) — the
+ *       heading shows the selected issue, falling back to the rec title.
+ *   B2  lib/ask-context.js guidedFixAskFindingScope() — the rule GuidedFix.js
+ *       uses when its inline Ask forwards findingFingerprintId.
+ *   B3  guide-plan focusIssue sanitisation and the SELECTED FINDING prompt block
+ *       are exercised through the real handler in guide-plan-regression.mjs.
+ *
+ * STRUCTURAL GUARDS (section S) remain source checks. They assert that removed
+ * workarounds stay removed and that React state wiring exists. They are NOT
+ * behavioral coverage: drawer open/close/expand interactions need a browser
+ * harness (Playwright, docs/known-issues.md KI-13). Keep them until then.
  */
-import assert from 'assert/strict';
-import { readFileSync } from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const require = createRequire(import.meta.url);
+require('@swc/register')({
+  jsc: { parser: { syntax: 'ecmascript', jsx: true }, transform: { react: { runtime: 'automatic' } }, baseUrl: ROOT, paths: { '@/*': ['./*'] } },
+  module: { type: 'commonjs' },
+});
+const React = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
+const GuidedFix = require(path.join(ROOT, 'app/report/[slug]/GuidedFix.js')).default;
+const { guidedFixAskFindingScope } = await import('../lib/ask-context.js');
 
-const recClientSrc  = readFileSync(path.resolve(__dirname, '../app/report/[slug]/ReportClient.js'), 'utf8');
-const guidedFixSrc  = readFileSync(path.resolve(__dirname, '../app/report/[slug]/GuidedFix.js'), 'utf8');
-const guidePlanSrc  = readFileSync(path.resolve(__dirname, '../app/api/guide-plan/route.js'), 'utf8');
-const guidanceSrc   = readFileSync(path.resolve(__dirname, '../lib/guidance.js'), 'utf8');
+const rec = { fingerprint: 'image-optimization', title: 'Optimize images', category: 'Performance', supporting_findings: [], finding_fingerprints: ['lh:image-delivery-insight'] };
+const render = issue => renderToStaticMarkup(React.createElement(GuidedFix, { rec, issue, reportId: 's', domain: 'site.test', onClose() {} }));
 
-console.log('Running guided-fix-rec-identity regression tests...\n');
+test('B1. heading shows the selected issue, not the rec title', () => {
+  const html = render({ message: 'Improve image delivery', fingerprintId: 'lh:image-delivery-insight' });
+  assert.match(html, /Improve image delivery/);
+});
 
-// ---------------------------------------------------------------------------
-// Test 1: buildRecMap does NOT contain FINGERPRINT_GROUP_CORRECTIONS
-// The workaround table must be removed — issue identity must be preserved
-// via the issue prop, not by remapping fingerprints.
-// ---------------------------------------------------------------------------
-assert.ok(
-  !recClientSrc.includes('FINGERPRINT_GROUP_CORRECTIONS'),
-  'MUST remove FINGERPRINT_GROUP_CORRECTIONS — workaround remaps fingerprints and loses issue identity'
-);
-console.log('  ✓ FINGERPRINT_GROUP_CORRECTIONS removed from ReportClient.js');
+test('B1. heading falls back to the rec title without an issue', () => {
+  assert.match(render(null), /Optimize images/);
+});
 
-// ---------------------------------------------------------------------------
-// Test 2: guidedFixIssue state exists and onGuide passes issue at all call sites
-// ---------------------------------------------------------------------------
-assert.ok(
-  recClientSrc.includes('guidedFixIssue'),
-  'ReportClient.js must have guidedFixIssue state for the selected issue'
-);
-assert.ok(
-  recClientSrc.includes("setGuidedFixIssue"),
-  'ReportClient.js must call setGuidedFixIssue when opening GuidedFix'
-);
+test('B2. finding-specific issue forwards its fingerprint to Ask', () => {
+  assert.equal(guidedFixAskFindingScope({ fingerprintId: 'lh:image-delivery-insight' }, rec), 'lh:image-delivery-insight');
+});
 
-// Count how many times onGuide(rec, issue) or onGuide(rec, iss) is called vs onGuide(rec) alone
-const onGuideWithIssueMatches = [...recClientSrc.matchAll(/onGuide\s*\([^)]*,\s*iss/g)];
-const onGuideRecOnly = [...recClientSrc.matchAll(/onGuide\s*\(\s*(?:rec|r)\s*\)/g)];
-assert.ok(
-  onGuideWithIssueMatches.length >= 2,
-  `onGuide must be called with (rec, issue) at multiple call sites; found ${onGuideWithIssueMatches.length}`
-);
-assert.equal(
-  onGuideRecOnly.length, 0,
-  `All onGuide call sites must pass issue; found ${onGuideRecOnly.length} call(s) with rec only:\n` +
-  onGuideRecOnly.map(m => m[0]).join('\n')
-);
-console.log('  ✓ guidedFixIssue state added; all onGuide call sites pass issue');
+test('B2. rec-level context never forwards a finding scope (ADR-008)', () => {
+  assert.equal(guidedFixAskFindingScope({ fingerprintId: 'lh:image-delivery-insight', _isRecLevelContext: true }, rec), null);
+});
 
-// ---------------------------------------------------------------------------
-// Test 3: GuidedFix accepts issue prop and uses it for heading and chat context
-// ---------------------------------------------------------------------------
-assert.ok(
-  guidedFixSrc.includes('issue,') || guidedFixSrc.includes('issue\n') || guidedFixSrc.match(/\{\s*rec,\s*issue/),
-  'GuidedFix must accept an `issue` prop in its function signature'
-);
-assert.ok(
-  guidedFixSrc.includes('issue?.message'),
-  'GuidedFix heading must use issue?.message when available'
-);
-assert.ok(
-  guidedFixSrc.includes('issue?.fingerprintId') || guidedFixSrc.includes("issue.fingerprintId"),
-  'GuidedFix sendChatMessage must forward issue.fingerprintId as findingFingerprintId'
-);
-assert.ok(
-  guidedFixSrc.includes('findingFingerprintId'),
-  'GuidedFix must pass findingFingerprintId to /api/ask'
-);
-console.log('  ✓ GuidedFix accepts issue prop; heading uses issue.message; chat uses issue.fingerprintId');
+test('B2. a rec fingerprint is never sent as a finding fingerprint (ADR-007)', () => {
+  assert.equal(guidedFixAskFindingScope({ fingerprintId: 'image-optimization' }, rec), null);
+  assert.equal(guidedFixAskFindingScope(null, rec), null);
+  assert.equal(guidedFixAskFindingScope({}, rec), null);
+});
 
-// ---------------------------------------------------------------------------
-// Test 4: Expanding GuidedFix only changes width — no drawer opened, no state reset
-// The old onExpandChat approach must be removed.
-// ---------------------------------------------------------------------------
-assert.ok(
-  !guidedFixSrc.includes('onExpandChat'),
-  'GuidedFix must NOT have onExpandChat prop — expansion must only change sidebar width'
-);
-assert.ok(
-  guidedFixSrc.includes('expanded') && guidedFixSrc.includes('setExpanded'),
-  'GuidedFix must have expanded state for panel width control'
-);
-assert.ok(
-  guidedFixSrc.includes('maxWidth: expanded ?') || guidedFixSrc.includes('maxWidth:expanded ?'),
-  'GuidedFix panel maxWidth must respond to expanded state'
-);
-// Expand button must be in the header, not in InlineChatPanel
-const inlineChatPanelFn = guidedFixSrc.match(/function InlineChatPanel\s*\([^)]*\)[^}]+(?:\{[^}]*\}[^}]*)*}/s)?.[0] || '';
-assert.ok(
-  !inlineChatPanelFn.includes('onExpand') || !inlineChatPanelFn.includes('Open in Ask Cernly'),
-  'InlineChatPanel must NOT have an expand button'
-);
-console.log('  ✓ Expansion handled by expanded state in GuidedFix header; onExpandChat removed');
+// ── S. Structural guards (source checks — see header) ─────────────────────────
+const src = f => readFileSync(path.join(ROOT, f), 'utf8');
+const reportClient = src('app/report/[slug]/ReportClient.js');
+const guidedFix = src('app/report/[slug]/GuidedFix.js');
 
-// ---------------------------------------------------------------------------
-// Test 5: Closing GuidedFix clears both rec and issue state (no stale issue on reopen)
-// ---------------------------------------------------------------------------
-const onCloseClearsBoth = recClientSrc.includes('setGuidedFixRec(null)') &&
-  recClientSrc.includes('setGuidedFixIssue(null)');
-assert.ok(
-  onCloseClearsBoth,
-  'onClose handler must clear both guidedFixRec and guidedFixIssue to prevent stale issue on reopen'
-);
-// Also verify they appear together in the same onClose context (arrow with braces)
-const onClosePattern = /onClose\s*=\s*\{[^}]*setGuidedFixRec\(null\)[^}]*setGuidedFixIssue\(null\)[^}]*\}|onClose\s*=>\s*\([^)]*\)[^}]*setGuidedFixRec\(null\)[^)]*setGuidedFixIssue\(null\)|onClose\s*=>\s*\{[^}]*setGuidedFixRec[^}]*setGuidedFixIssue[^}]*\}/;
-assert.ok(
-  onClosePattern.test(recClientSrc),
-  'onClose must clear guidedFixRec and guidedFixIssue in the same handler'
-);
-console.log('  ✓ onClose clears both guidedFixRec and guidedFixIssue — no stale issue on reopen');
+test('S1. removed workarounds stay removed', () => {
+  for (const banned of ['FINGERPRINT_GROUP_CORRECTIONS', 'guidedFixHidden', '_fromGuidedFix', '_seedMessages', '_initialExpanded']) {
+    assert.ok(!reportClient.includes(banned), `${banned} must not return to ReportClient.js`);
+  }
+  assert.ok(!/visibility:\s*'hidden'/.test(reportClient), 'no visibility:hidden wrapper around GuidedFix');
+  assert.ok(!guidedFix.includes('onExpandChat'), 'expansion is width-only; no onExpandChat');
+});
 
-// ---------------------------------------------------------------------------
-// Test 6 (bonus): guide-plan API accepts focusIssue and sanitises it
-// ---------------------------------------------------------------------------
-assert.ok(
-  guidePlanSrc.includes('focusIssue'),
-  'guide-plan route must accept focusIssue from request body'
-);
-assert.ok(
-  guidePlanSrc.includes('safeFocusIssue'),
-  'guide-plan route must sanitise focusIssue before passing to generateGuidancePlan'
-);
-assert.ok(
-  guidanceSrc.includes('focusIssue') && guidanceSrc.includes('SELECTED FINDING'),
-  'guidance.js buildPrompt must inject a SELECTED FINDING block when focusIssue is present'
-);
-console.log('  ✓ guide-plan API accepts and sanitises focusIssue; guidance.js injects it into prompt');
+test('S2. every onGuide call site passes the issue (state wiring; browser test pending)', () => {
+  assert.ok([...reportClient.matchAll(/onGuide\s*\([^)]*,\s*iss/g)].length >= 2);
+  assert.equal([...reportClient.matchAll(/onGuide\s*\(\s*(?:rec|r)\s*\)/g)].length, 0);
+  assert.ok(reportClient.includes('setGuidedFixIssue'));
+});
 
-// ---------------------------------------------------------------------------
-// Test 7 (bonus): guidedFixHidden and all visibility:hidden workarounds removed
-// ---------------------------------------------------------------------------
-assert.ok(
-  !recClientSrc.includes('guidedFixHidden'),
-  'guidedFixHidden state must be removed from ReportClient.js'
-);
-assert.ok(
-  !recClientSrc.includes('visibility: \'hidden\'') && !recClientSrc.includes('visibility:\'hidden\''),
-  'visibility:hidden wrapper around GuidedFix must be removed'
-);
-assert.ok(
-  !recClientSrc.includes('_fromGuidedFix'),
-  '_fromGuidedFix drawer context flag must be removed'
-);
-assert.ok(
-  !recClientSrc.includes('_seedMessages'),
-  '_seedMessages drawer context flag must be removed'
-);
-assert.ok(
-  !recClientSrc.includes('_initialExpanded'),
-  '_initialExpanded drawer context flag must be removed'
-);
-console.log('  ✓ All visibility:hidden / drawer-seeding workarounds removed');
+test('S3. closing Guided Fix clears both rec and issue (state wiring; browser test pending)', () => {
+  assert.match(reportClient, /onClose\s*=\s*\{\s*\(\)\s*=>\s*\{[^}]*setGuidedFixRec\(null\)[^}]*setGuidedFixIssue\(null\)/);
+});
 
-console.log('\nAll guided-fix-rec-identity tests passed ✓');
+test('S4. expand state drives panel width (browser test pending)', () => {
+  assert.ok(guidedFix.includes('setExpanded'));
+  assert.ok(/maxWidth:\s*expanded \?/.test(guidedFix));
+});

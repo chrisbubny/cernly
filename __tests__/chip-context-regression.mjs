@@ -1,184 +1,99 @@
 /**
- * Regression test — chip click on a finding must supply findingFingerprintId to /api/ask,
- * and /api/ask must auto-resolve recFingerprint from finding_fingerprints when the client
- * didn't send one.
+ * Regression test — a chip click on a finding supplies findingFingerprintId to
+ * /api/ask, and /api/ask auto-resolves the parent recommendation so the AI
+ * receives that recommendation's measured evidence.
  *
- * Acceptance test: clicking "Why is this happening?" on the font-display finding
- * must result in the AI receiving the full recommendation evidence (font file names,
- * wasted ms) without the user having to specify which finding they meant.
+ * Converted 2026-11-29 (Phase 0) from inline copies to production code:
+ *   Layer 1  lib/ask-context.js buildAskDrawerContext()  (ReportClient onAskCernly)
+ *   Layer 2  lib/ask-context.js buildAskRequestBody()    (AskCernlyDrawer POST)
+ *   Layer 3+4 app/api/ask/route.js POST handler — real handler; Clerk, store and
+ *            the Anthropic transport are mocked. Assertions read the system
+ *            prompt actually sent to the model.
  *
- * Tests three layers:
- *   1. drawerContext always contains _findingFingerprintId from onAskCernly
- *   2. POST body always includes findingFingerprintId
- *   3. /api/ask auto-resolves effectiveRecFingerprint from finding_fingerprints
+ * The inline copy of layer 1 had already drifted: it forwarded
+ * _findingFingerprintId for rec-level Action Plan tasks, which production
+ * deliberately does not (ADR-008). That case is now asserted.
  */
-
+import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-// ─── 1. drawerContext builder — onAskCernly always includes _findingFingerprintId ──
-function buildDrawerContext(iss, suggestedQ, matchedRec, extra) {
-  return {
-    title: iss.message,
-    category: iss.area,
-    detail: iss.description || iss.detail,
-    // Always forward the issue's stable fingerprint
-    ...(iss.fingerprintId ? { _findingFingerprintId: iss.fingerprintId } : {}),
-    // Rec fingerprint only when explicitly available
-    ...(matchedRec?.fingerprint ? { _recFingerprint: matchedRec.fingerprint } : {}),
-    ...(suggestedQ ? { _initialMessage: suggestedQ } : {}),
-    ...(extra?.element ? { _elementContext: extra.element } : {}),
-  };
-}
+let report, recs, sent;
+mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'owner' }) } });
+mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
+  getReportBySlug: async () => structuredClone(report), getReport: async () => structuredClone(report),
+  getRecommendationsByReport: async () => structuredClone(recs), reserveAskSlot: async () => ({ allowed: true }),
+} });
 
-// Font-display issue — as it comes out of scoring.js (fingerprintId assigned)
-const fontDisplayIssue = {
-  area: 'Performance',
-  message: 'Ensure text remains visible during webfont load',
-  auditId: 'font-display',
-  fingerprintId: 'lh:font-display',
-  severity: 'warning',
+const { buildAskDrawerContext, buildAskRequestBody } = await import('../lib/ask-context.js');
+const { buildBaseRecommendations } = await import('../lib/recommendations.js');
+const { assignIssueFingerprintIds } = await import('../lib/scoring.js');
+const { POST } = await import('../app/api/ask/route.js');
+
+const fontIssue = () => assignIssueFingerprintIds([{
+  area: 'Performance', source: 'lighthouse', auditId: 'font-display-insight', severity: 'warning',
+  message: 'Font display', description: 'Consider setting font-display to swap.',
   items: [
     { url: 'https://use.typekit.net/Omnes-Regular.ttf', label: 'Omnes-Regular.ttf', wastedMs: 60 },
     { url: 'https://use.typekit.net/Omnes-SemiBold.ttf', label: 'Omnes-SemiBold.ttf', wastedMs: 35 },
   ],
-};
+}])[0];
 
-// Scenario A: rec IS matched client-side
-const matchedRec = { fingerprint: 'performance-font-display', title: 'Fix font-display' };
-const ctxWithRec = buildDrawerContext(fontDisplayIssue, 'Why is this happening?', matchedRec, null);
-
-assert.equal(ctxWithRec._findingFingerprintId, 'lh:font-display', 'fingerprintId always set when rec available');
-assert.equal(ctxWithRec._recFingerprint, 'performance-font-display', 'recFingerprint set when rec available');
-assert.equal(ctxWithRec._initialMessage, 'Why is this happening?', 'initialMessage forwarded');
-console.log('✓ Step 1a: drawerContext contains both IDs when rec is available');
-
-// Scenario B: rec is null (no recommendation generated / old scan)
-const ctxNoRec = buildDrawerContext(fontDisplayIssue, 'Why is this happening?', null, null);
-
-assert.equal(ctxNoRec._findingFingerprintId, 'lh:font-display', 'fingerprintId set even when rec is null');
-assert.ok(!ctxNoRec._recFingerprint, 'recFingerprint absent when rec is null');
-console.log('✓ Step 1b: drawerContext still contains fingerprintId when rec is null');
-
-// ─── 2. POST body builder — findingFingerprintId always included ──────────────────
-function buildPostBody({ question, reportId, messages, findingFingerprintId, recFingerprint, elementContext }) {
-  return {
-    question, reportId, messages: messages.slice(-6),
-    ...(findingFingerprintId ? { findingFingerprintId } : {}),
-    ...(recFingerprint ? { recFingerprint } : {}),
-    ...(elementContext ? { elementContext } : {}),
-  };
-}
-
-const postBodyWithRec = buildPostBody({
-  question: 'Why is this happening?',
-  reportId: 'report-123',
-  messages: [],
-  findingFingerprintId: ctxWithRec._findingFingerprintId,
-  recFingerprint: ctxWithRec._recFingerprint || null,
+beforeEach(() => {
+  process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
+  const issue = fontIssue();
+  report = { id: 1, userId: 'owner', url: 'https://site.test', scores: {}, issues: [issue] };
+  recs = buildBaseRecommendations(report.issues, {});
+  sent = null;
+  global.fetch = async (_u, o) => { sent = JSON.parse(o.body); return Response.json({ content: [{ type: 'text', text: 'Grounded answer' }] }); };
 });
 
-assert.equal(postBodyWithRec.findingFingerprintId, 'lh:font-display', 'POST includes findingFingerprintId');
-assert.equal(postBodyWithRec.recFingerprint, 'performance-font-display', 'POST includes recFingerprint when available');
-console.log('✓ Step 2a: POST body includes both IDs when rec is available');
+const ask = body => POST(new Request('https://cernly.test/api/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }));
 
-const postBodyNoRec = buildPostBody({
-  question: 'Why is this happening?',
-  reportId: 'report-123',
-  messages: [],
-  findingFingerprintId: ctxNoRec._findingFingerprintId,
-  recFingerprint: ctxNoRec._recFingerprint || null,
+test('layer 1: drawer context forwards the finding fingerprint, with and without a matched rec', () => {
+  const issue = fontIssue();
+  const rec = recs[0];
+  const withRec = buildAskDrawerContext(issue, 'Why is this happening?', rec, null);
+  assert.equal(withRec._findingFingerprintId, 'lh:font-display-insight');
+  assert.equal(withRec._recFingerprint, rec.fingerprint);
+  assert.equal(withRec._initialMessage, 'Why is this happening?');
+  const noRec = buildAskDrawerContext(issue, 'Why is this happening?', null, null);
+  assert.equal(noRec._findingFingerprintId, 'lh:font-display-insight');
+  assert.ok(!('_recFingerprint' in noRec));
 });
 
-assert.equal(postBodyNoRec.findingFingerprintId, 'lh:font-display', 'POST includes findingFingerprintId even without rec');
-assert.ok(!postBodyNoRec.recFingerprint, 'POST has no recFingerprint when rec was null client-side');
-console.log('✓ Step 2b: POST body includes findingFingerprintId even when rec was null client-side');
+test('layer 1: rec-level Action Plan tasks do NOT forward a finding scope (ADR-008)', () => {
+  const ctx = buildAskDrawerContext({ ...fontIssue(), _isRecLevelContext: true }, null, recs[0], null);
+  assert.ok(!('_findingFingerprintId' in ctx));
+  assert.equal(ctx._recFingerprint, recs[0].fingerprint);
+});
 
-// ─── 3. /api/ask auto-resolution — effectiveRecFingerprint from finding_fingerprints ──
-function resolveEffectiveRecFingerprint(recFingerprint, findingFingerprintId, recommendations) {
-  let effectiveRecFingerprint = recFingerprint;
-  if (!effectiveRecFingerprint && findingFingerprintId) {
-    const autoRec = (recommendations || []).find(r =>
-      Array.isArray(r.finding_fingerprints) &&
-      r.finding_fingerprints.includes(findingFingerprintId)
-    );
-    if (autoRec?.fingerprint) effectiveRecFingerprint = autoRec.fingerprint;
-  }
-  return effectiveRecFingerprint;
-}
+test('layer 2: POST body carries findingFingerprintId; recFingerprint only when present', () => {
+  const body = buildAskRequestBody({ question: 'q', reportId: 'r', messages: Array(9).fill({ role: 'user', content: 'x' }), findingFingerprintId: 'lh:font-display-insight', recFingerprint: null });
+  assert.equal(body.findingFingerprintId, 'lh:font-display-insight');
+  assert.ok(!('recFingerprint' in body));
+  assert.equal(body.messages.length, 6, 'history trimmed to last 6');
+  const withRec = buildAskRequestBody({ question: 'q', reportId: 'r', messages: [], findingFingerprintId: 'lh:font-display-insight', recFingerprint: 'resource-efficiency' });
+  assert.equal(withRec.recFingerprint, 'resource-efficiency');
+  const plat = buildAskRequestBody({ question: 'q', reportId: 'r', messages: [], detectedPlatform: null, userPlatform: { name: 'WordPress' } });
+  assert.deepEqual(plat.userPlatform, { name: 'WordPress' });
+  const platDetected = buildAskRequestBody({ question: 'q', reportId: 'r', messages: [], detectedPlatform: { name: 'Shopify' }, userPlatform: { name: 'WordPress' } });
+  assert.ok(!('userPlatform' in platDetected), 'scan detection wins over user override');
+});
 
-const mockRecommendations = [
-  {
-    fingerprint: 'performance-font-display',
-    title: 'Fix font-display for custom fonts',
-    finding_fingerprints: ['lh:font-display'],
-    supporting_findings: [{
-      message: 'Ensure text remains visible during webfont load',
-      severity: 'warning',
-      items: [
-        { url: 'https://use.typekit.net/Omnes-Regular.ttf', label: 'Omnes-Regular.ttf', wastedMs: 60 },
-        { url: 'https://use.typekit.net/Omnes-SemiBold.ttf', label: 'Omnes-SemiBold.ttf', wastedMs: 35 },
-      ],
-    }],
-  },
-  {
-    fingerprint: 'seo-meta-desc',
-    title: 'Add meta description',
-    finding_fingerprints: ['seo:meta_desc_missing'],
-    supporting_findings: [],
-  },
-];
+test('layers 3+4: finding-only request auto-resolves the parent rec and its evidence reaches the model', async () => {
+  const issue = report.issues[0];
+  const parent = recs.find(r => r.finding_fingerprints?.includes(issue.canonicalFingerprintId));
+  assert.ok(parent, 'font-display-insight belongs to a recommendation');
+  const res = await ask({ question: 'Why is this happening?', reportId: 'slug', findingFingerprintId: issue.fingerprintId });
+  assert.equal(res.status, 200);
+  assert.ok(sent, 'model was called');
+  assert.match(sent.system, /Omnes-Regular\.ttf/);
+  assert.match(sent.system, /Omnes-SemiBold\.ttf/);
+  assert.match(sent.system, new RegExp(parent.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+});
 
-// When client sent no recFingerprint but did send findingFingerprintId
-const resolvedFp = resolveEffectiveRecFingerprint(null, 'lh:font-display', mockRecommendations);
-assert.equal(resolvedFp, 'performance-font-display', 'auto-resolves rec fingerprint from finding_fingerprints');
-console.log('✓ Step 3a: auto-resolved correct recFingerprint from findingFingerprintId');
-
-// When client sent recFingerprint explicitly, it takes precedence
-const explicitFp = resolveEffectiveRecFingerprint('performance-font-display', 'lh:font-display', mockRecommendations);
-assert.equal(explicitFp, 'performance-font-display', 'explicit recFingerprint not overridden');
-console.log('✓ Step 3b: explicit recFingerprint takes precedence over auto-resolution');
-
-// When no rec exists for the findingFingerprintId, returns null gracefully
-const noMatchFp = resolveEffectiveRecFingerprint(null, 'lh:unknown-audit', mockRecommendations);
-assert.equal(noMatchFp, null, 'returns null when no rec matches findingFingerprintId');
-console.log('✓ Step 3c: returns null gracefully when no matching rec');
-
-// When findingFingerprintId is also absent, returns null (pre-fix fallback)
-const noIdFp = resolveEffectiveRecFingerprint(null, null, mockRecommendations);
-assert.equal(noIdFp, null, 'returns null when both IDs absent');
-console.log('✓ Step 3d: returns null when both IDs absent');
-
-// ─── 4. End-to-end: focusRecBlock would include font evidence ─────────────────────
-// Mirror the focusRecBlock builder from /api/ask/route.js
-function buildFocusRecBlock(effectiveRecFingerprint, recommendations) {
-  if (!effectiveRecFingerprint) return '';
-  const focusRec = (recommendations || []).find(r => r.fingerprint === effectiveRecFingerprint);
-  if (!focusRec) return '';
-
-  const findingLines = (focusRec.supporting_findings || []).slice(0, 8).map(f => {
-    const itemNote = f.items?.length
-      ? ' [affected: ' + f.items.slice(0, 5).map(it => {
-          const name = it.label || (it.url ? it.url.split('/').pop().split('?')[0] || it.url : '');
-          const ms = it.wastedMs != null ? `${it.wastedMs}ms wasted` : '';
-          return [name, ms].filter(Boolean).join(' ');
-        }).filter(Boolean).join(', ') + ']'
-      : '';
-    return `  - [${(f.severity || 'issue').toUpperCase()}] ${f.message}${itemNote}`;
-  }).join('\n');
-
-  return `\nRECOMMENDATION IN FOCUS: ${focusRec.title}\nSupporting findings:\n${findingLines}\n`;
-}
-
-// Simulate the scenario: chip click without explicit recFingerprint
-const fp = resolveEffectiveRecFingerprint(null, 'lh:font-display', mockRecommendations);
-const block = buildFocusRecBlock(fp, mockRecommendations);
-
-assert.ok(block.includes('RECOMMENDATION IN FOCUS'), 'block contains recommendation header');
-assert.ok(block.includes('Omnes-Regular.ttf'), 'block includes Omnes-Regular.ttf');
-assert.ok(block.includes('Omnes-SemiBold.ttf'), 'block includes Omnes-SemiBold.ttf');
-assert.ok(block.includes('60ms wasted'), 'block includes wasted ms for first font');
-assert.ok(block.includes('35ms wasted'), 'block includes wasted ms for second font');
-console.log('✓ Step 4: focusRecBlock includes font evidence via auto-resolved fingerprint');
-
-console.log('\n✅ All chip-context regression tests passed');
-console.log('   Font-display scenario: chip click → findingFingerprintId → auto-resolve rec → AI sees evidence');
+test('layers 3+4: unknown finding is refused before the model is called', async () => {
+  const res = await ask({ question: 'q', reportId: 'slug', findingFingerprintId: 'lh:unknown-audit' });
+  assert.equal(res.status, 422);
+  assert.equal(sent, null);
+});

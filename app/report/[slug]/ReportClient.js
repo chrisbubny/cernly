@@ -6,6 +6,8 @@ import { useParams, useSearchParams, useRouter } from 'next/navigation';
 import { useClerk } from '@clerk/nextjs';
 import { compareScans, selectComparisonPair } from '@/lib/comparison';
 import { buildPriorityTasks, getImpact } from '@/lib/priority-tasks';
+import { buildRecMap, resolveIssueRec } from '@/lib/rec-map';
+import { buildAskDrawerContext, buildAskRequestBody } from '@/lib/ask-context';
 import GuidedFix from './GuidedFix';
 import AffectedElements from './AffectedElements';
 import ProgressTab from './ProgressTab';
@@ -213,9 +215,7 @@ function CategorySection({ label, accent, issues, auditStatus, sectionSummary, r
                     </div>
                   )}
                   {issues.map((issue, i) => {
-                    const fp = issue.fingerprintId || issue.fingerprint || '';
-                    const cid = issue.canonicalFingerprintId || fp;
-                    const issueRec = recMap ? (recMap[fp] || recMap[cid] || null) : null;
+                    const issueRec = resolveIssueRec(recMap, issue);
                     return <FindingRow key={i} issue={issue} rec={issueRec} onGuide={onGuide} />;
                   })}
                 </>
@@ -227,24 +227,8 @@ function CategorySection({ label, accent, issues, auditStatus, sectionSummary, r
 }
 
 /* ─── Contextual guidance from recommendation data ─── */
-/**
- * Build a fingerprint → recommendation lookup map from a report's recommendations array.
- * Called once per render in the main component and passed down to FixCard.
- */
-function buildRecMap(recommendations) {
-  const map = {};
-  if (!Array.isArray(recommendations)) return map;
-  for (const rec of recommendations) {
-    if (rec.fingerprint) map[rec.fingerprint] = rec;
-    // Also index by each finding_fingerprint prefix so individual findings resolve
-    if (Array.isArray(rec.finding_fingerprints)) {
-      for (const fp of rec.finding_fingerprints) {
-        if (!map[fp]) map[fp] = rec;
-      }
-    }
-  }
-  return map;
-}
+// buildRecMap / resolveIssueRec (fingerprint → recommendation lookup) live in
+// lib/rec-map.js so regression tests exercise the production implementation.
 
 /**
  * Return structured contextual guidance for a finding/issue using stored recommendation data.
@@ -1086,14 +1070,11 @@ function AskCernlyDrawer({ reportId, domain, onClose, initialContext, initialMes
       const res = await fetch('/api/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question: q, reportId, messages: updated.slice(-6),
-          ...(findingFingerprintId ? { findingFingerprintId } : {}),
-          ...(recFingerprint ? { recFingerprint } : {}),
-          ...(activeStep ? { activeStep } : {}),
-          ...(elementContext ? { elementContext } : {}),
-          ...(!detectedPlatform && userPlatform?.name ? { userPlatform } : {}),
-        }),
+        body: JSON.stringify(buildAskRequestBody({
+          question: q, reportId, messages: updated,
+          findingFingerprintId, recFingerprint, activeStep, elementContext,
+          detectedPlatform, userPlatform,
+        })),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -2512,8 +2493,7 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
           // For rec-backed tasks, _rec and _recFingerprint are pre-resolved by buildPriorityTasks.
           // For ungrouped findings, fall back to the recMap lookup by fingerprint.
           const fp  = issue.fingerprintId || issue.fingerprint || '';
-          const cid = issue.canonicalFingerprintId || fp;
-          const matchedRec = issue._rec || recMap[fp] || recMap[cid] || null;
+          const matchedRec = resolveIssueRec(recMap, issue, { preferResolved: true });
           // Work item is keyed by rec fingerprint (from DB) — use _recFingerprint when available.
           const wiKey = issue._recFingerprint || fp;
           const workItem = workItems[wiKey] || (() => {
@@ -2545,22 +2525,7 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
               onStatusChange={handleStatusChange}
               onGuide={(r, iss) => { setGuidedFixRec(r); setGuidedFixIssue(iss || null); }}
               onAskCernly={(iss, suggestedQ, matchedRec, extra) => {
-                setDrawerContext({
-                  title: iss.message,
-                  category: iss.area,
-                  detail: iss.description || iss.detail,
-                  // Forward finding fingerprint only for finding-specific context.
-                  // Rec-level tasks (_isRecLevelContext) use rec context only — the rep
-                  // finding fingerprint is NOT forwarded as a focus scope for Ask.
-                  ...(!iss._isRecLevelContext && iss.fingerprintId
-                    ? { _findingFingerprintId: iss.fingerprintId }
-                    : {}),
-                  // Forward rec fingerprint for full recommendation context when available
-                  ...(matchedRec?.fingerprint ? { _recFingerprint: matchedRec.fingerprint } : {}),
-                  ...(suggestedQ ? { _initialMessage: suggestedQ } : {}),
-                  // Per-element context: passed when user clicks "Fix this →" on a specific item
-                  ...(extra?.element ? { _elementContext: extra.element } : {}),
-                });
+                setDrawerContext(buildAskDrawerContext(iss, suggestedQ, matchedRec, extra));
                 setDrawerOpen(true);
               }}
               onVerify={handleVerify}

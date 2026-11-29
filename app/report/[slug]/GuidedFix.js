@@ -17,6 +17,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import AffectedElements from './AffectedElements';
 import AskMarkdown from './AskMarkdown';
 import { KNOWN_PLATFORMS } from '@/lib/platform';
+import { guidedFixAskFindingScope } from '@/lib/ask-context';
 
 // ---------------------------------------------------------------------------
 // Design tokens — light theme
@@ -909,13 +910,10 @@ export default function GuidedFix({
           question: q,
           reportId,
           recFingerprint: rec?.fingerprint,
-          // Forward findingFingerprintId only for finding-specific context:
-          // - issue._isRecLevelContext: Action Plan rec-backed task → rec context only
-          // - issue.fingerprintId must be a real finding ID (not rec.fingerprint)
-          ...(!issue?._isRecLevelContext
-              && issue?.fingerprintId
-              && issue.fingerprintId !== rec?.fingerprint
-            ? { findingFingerprintId: issue.fingerprintId }
+          // Forward findingFingerprintId only for finding-specific context
+          // (rule in lib/ask-context.js guidedFixAskFindingScope).
+          ...(guidedFixAskFindingScope(issue, rec)
+            ? { findingFingerprintId: guidedFixAskFindingScope(issue, rec) }
             : {}),
           activeStep: chatStep,
           messages: chatMessages.slice(-6),
