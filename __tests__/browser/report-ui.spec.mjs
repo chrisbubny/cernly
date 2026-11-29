@@ -1,0 +1,152 @@
+// Report UI behaviour that was previously asserted by grepping ReportClient.js
+// (__tests__/implementation-pass1.mjs sections C and D — KI-25). These run the
+// bundled PRODUCTION ReportClient; only /api/* is answered from fixtures.
+import { test, expect } from '@playwright/test';
+import { openReport, fixture } from './support.mjs';
+
+const ok = (route, body) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+const FP = 'lh:lcp-breakdown-insight';
+const outcomes = [
+  { fingerprintId: 'lh:lcp-breakdown-insight', outcome: 'still_detected', message: 'LCP breakdown' },
+  { fingerprintId: 'lh:largest-contentful-paint', outcome: 'likely_resolved', message: 'Largest Contentful Paint' },
+];
+const verifyWith = verifiedStatus => (b, route) => ok(route, { verifiedStatus, findingOutcomes: outcomes, comparabilityLevel: 'full', comparedAt: '2026-11-29T12:00:00Z', currentReportId: 101 });
+const SEARCH = `?verify=${encodeURIComponent(FP)}&prevReportId=100`;
+
+test.describe('Verification result banner', () => {
+  test('?verify= runs server verification for that rec against the previous report', async ({ page }) => {
+    const { calls } = await openReport(page, { search: SEARCH, verify: verifyWith('partially_resolved') });
+    await expect.poll(() => calls.verify.length).toBe(1);
+    expect(calls.verify[0]).toEqual({ recFingerprint: FP, previousReportId: 100, currentReportId: 101 });
+  });
+
+  test('partially resolved: shows the outcome and a "Fix remaining issue →" action that opens the Action plan', async ({ page }) => {
+    await openReport(page, { search: SEARCH, verify: verifyWith('partially_resolved') });
+    await expect(page.getByText('Partially resolved', { exact: true })).toBeVisible();
+    const fixRemaining = page.getByRole('button', { name: 'Fix remaining issue →' });
+    await expect(fixRemaining).toBeVisible();
+    await fixRemaining.click();
+    // The tab bar marks the active tab by style only (no aria-selected).
+    await expect(page.getByRole('button', { name: /^Action plan/ })).toHaveCSS('font-weight', '800');
+    await expect(page.getByRole('button', { name: /^Progress/ })).toHaveCSS('font-weight', '600');
+  });
+
+  test('"Fix remaining" is offered only for partially_resolved', async ({ page }) => {
+    await openReport(page, { search: SEARCH, verify: verifyWith('still_detected') });
+    await expect(page.getByText('Still detected', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Fix remaining/ })).toHaveCount(0);
+  });
+
+  test('"View full comparison →" (no "in Progress tab") opens Progress, where the banner is suppressed', async ({ page }) => {
+    await openReport(page, { search: SEARCH, verify: verifyWith('partially_resolved') });
+    await expect(page.getByText('Partially resolved', { exact: true })).toBeVisible();
+    await expect(page.getByText(/View full comparison in Progress tab/)).toHaveCount(0);
+    await page.getByRole('button', { name: 'View full comparison →' }).click();
+    await expect(page.getByRole('button', { name: /^Progress/ })).toHaveCSS('font-weight', '800');
+    await expect(page.getByText('Partially resolved', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'View full comparison →' })).toHaveCount(0);
+  });
+});
+
+test.describe('Ask Cernly drawer expand/collapse', () => {
+  test('toggle widens the drawer to min(90vw, 680px) and back, with an accessible label', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await openReport(page, { ask: (b, route) => ok(route, { answer: 'Answer.' }) });
+    await page.getByRole('button', { name: /^Action plan/ }).click();
+    await page.getByText('LCP breakdown', { exact: true }).first().click();
+    await page.getByRole('button', { name: 'Why is this happening?' }).first().click();
+    const expand = page.getByRole('button', { name: 'Expand panel' });
+    await expect(expand).toBeVisible();
+    const panel = page.getByText('Ask Cernly AI', { exact: true })
+      .locator('xpath=ancestor::div[contains(@style,"position: fixed") and contains(@style,"right: 0")][1]');
+    const width = async () => (await panel.boundingBox()).width;
+    await expect.poll(width).toBe(380);
+    expect(await panel.evaluate(el => getComputedStyle(el).transitionProperty)).toContain('width');
+    await expand.click();
+    await expect(page.getByRole('button', { name: 'Collapse panel' })).toBeVisible();
+    await expect.poll(width).toBe(680);
+    await page.getByRole('button', { name: 'Collapse panel' }).click();
+    await expect(page.getByRole('button', { name: 'Expand panel' })).toBeVisible();
+    await expect.poll(width).toBe(380);
+  });
+});
+
+// ── Milestone 1 (lib/__tests__/milestone1.test.mjs suites 4–5 were source greps — KI-22, KI-25) ──
+
+test.describe('?rec= deep link', () => {
+  test('opens the Action plan with that card expanded', async ({ page }) => {
+    await openReport(page, { search: '?rec=' + encodeURIComponent(FP) });
+    await expect(page.getByRole('button', { name: /^Action plan/ })).toHaveCSS('font-weight', '800');
+    // Expanded without a click: the card's Ask chips are visible.
+    const card = page.locator('div').filter({ has: page.getByText('LCP breakdown', { exact: true }) })
+      .filter({ has: page.getByRole('button', { name: 'Why is this happening?' }) }).last();
+    await expect(card.getByRole('button', { name: 'Why is this happening?' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Why is this happening?' })).toHaveCount(1);   // only that card
+  });
+
+  test('current behaviour: highlighting matches the task finding fingerprint, not a group rec fingerprint', async ({ page }) => {
+    // seo-meta is a group rec; its Action plan task carries fingerprintId seo:meta_desc_missing.
+    await openReport(page, { search: '?rec=seo-meta' });
+    await expect(page.getByRole('button', { name: /^Action plan/ })).toHaveCSS('font-weight', '800');
+    await expect(page.getByRole('button', { name: 'Why is this happening?' })).toHaveCount(0);
+  });
+});
+
+test.describe("Overview next-best-step card (Cernly's Take impact text)", () => {
+  const base = () => fixture().report;
+  const withRecs = (patch0, patch1 = {}, extra = {}) => {
+    const r = base();
+    r.recommendations = [{ ...r.recommendations[0], ...patch0 }, { ...r.recommendations[1], ...patch1 }, ...r.recommendations.slice(2)];
+    return { ...r, ...extra };
+  };
+  const card = page => page.locator('div[style*="linear-gradient(145deg"]').first();
+  const open = async (page, report) => {
+    const errors = []; page.on('pageerror', e => errors.push(e.message));
+    await openReport(page, { report });
+    await expect(card(page)).toBeVisible();
+    return errors;
+  };
+
+  test('why_it_matters is the impact text; what_we_found is shown as evidence', async ({ page }) => {
+    const errors = await open(page, withRecs({ why_it_matters: 'WHY-A', what_we_found: 'FOUND-A', explanation: 'EXPL-A' }));
+    await expect(card(page).getByText('WHY-A', { exact: true })).toBeVisible();
+    await expect(card(page).getByText('What we found', { exact: true })).toBeVisible();
+    await expect(card(page).getByText('FOUND-A', { exact: true })).toBeVisible();
+    await expect(card(page).getByText('EXPL-A')).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('falls back to what_we_found, then explanation', async ({ page }) => {
+    await open(page, withRecs({ why_it_matters: null, what_we_found: 'FOUND-A', explanation: 'EXPL-A' }));
+    await expect(card(page).getByText('FOUND-A', { exact: true })).toBeVisible();
+    await expect(card(page).getByText('What we found', { exact: true })).toHaveCount(0);
+  });
+
+  test('falls back to explanation when the other two are absent', async ({ page }) => {
+    await open(page, withRecs({ why_it_matters: null, what_we_found: null, explanation: 'EXPL-A' }));
+    await expect(card(page).getByText('EXPL-A', { exact: true })).toBeVisible();
+  });
+
+  test('never uses actions[0].detail as impact text (it appears once, as the first action)', async ({ page }) => {
+    await open(page, withRecs({ why_it_matters: null, what_we_found: null, explanation: null, actions: [{ title: 'Fix: x', detail: 'DETAIL-ONLY' }] }));
+    await expect(card(page).getByText('First action', { exact: true })).toBeVisible();
+    await expect(card(page).getByText('DETAIL-ONLY', { exact: true })).toHaveCount(1);
+  });
+
+  test('KI-22: with a completed assessment the card shows the linked top-opportunity rec and its impact text', async ({ page }) => {
+    const r0 = base().recommendations;
+    const report = withRecs({ why_it_matters: 'WHY-A' }, { why_it_matters: 'WHY-B', what_we_found: 'FOUND-B' }, {
+      assessmentStatus: 'completed',
+      assessment: { headline: 'Assessment headline', summary: 'Assessment summary.',
+        top_opportunity: { title: 'Top', rationale: 'Because.', recommendation_fingerprints: [r0[1].fingerprint] },
+        strengths: [], concerns: [], next_steps: [], confidence: { level: 'medium', explanation: '' },
+        coverage: { audits_ran: ['performance', 'seo', 'security', 'accessibility'], audits_failed: [], limitations: null } },
+    });
+    const errors = await open(page, report);
+    await expect(card(page).getByText(r0[1].title, { exact: true })).toBeVisible();
+    await expect(card(page).getByText('WHY-B', { exact: true })).toBeVisible();
+    await expect(card(page).getByText('FOUND-B', { exact: true })).toBeVisible();
+    await expect(card(page).getByText('WHY-A')).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+});

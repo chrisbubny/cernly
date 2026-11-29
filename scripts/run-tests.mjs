@@ -26,6 +26,11 @@
  *   npm test -- --json               machine-readable summary on stdout
  *   npm test -- --with-db            also run DATABASE_URL-dependent files
  *                                    (requires DATABASE_URL in the shell; never production)
+ *
+ * Browser tests (__tests__/browser/*.spec.mjs, Playwright) are NOT run here; the
+ * summary says so on every run. They are required separately:
+ *   npm run test:browser             (scripts/run-browser-tests.mjs; fails if not run)
+ *   npm run test:all                 npm test && npm run test:browser
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -40,7 +45,7 @@ const withDb = args.includes('--with-db');
 const filters = args.filter(a => !a.startsWith('--'));
 
 // Files that are not tests, or need resources the harness does not provide.
-const NOT_TESTS = [/__tests__\/helpers\//, /alias-(hooks|loader)\.mjs$/];
+const NOT_TESTS = [/__tests__\/helpers\//, /__tests__\/browser\//, /alias-(hooks|loader)\.mjs$/];
 const NEEDS_DB = [/ask-quota-integration\.mjs$/];
 
 function discover() {
@@ -137,5 +142,7 @@ if (asJson) {
   console.log(`\n${rows.length} files · ${count('PASS')} pass · ${count('KNOWN FAIL')} known fail · ${count('NEW FAIL')} new fail · ${count('UNEXPECTED PASS')} unexpected pass · Node ${process.version}`);
   if (missing.length) console.log(`Registry entries with no matching file: ${missing.map(m => m.file).join(', ')}`);
   if (!withDb) console.log('Skipped (needs --with-db and a non-production DATABASE_URL): ' + NEEDS_DB.map(String).join(', '));
+  const specs = fs.readdirSync(path.join(ROOT, '__tests__/browser')).filter(f => f.endsWith('.spec.mjs'));
+  console.log(`NOT RUN here: ${specs.length} browser spec files (__tests__/browser) — required separately: npm run test:browser (or npm run test:all)`);
 }
 process.exit(rows.some(r => r.status === 'NEW FAIL' || r.status === 'UNEXPECTED PASS') || missing.length ? 1 : 0);

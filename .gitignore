@@ -28,3 +28,6 @@ next-env.d.ts
 .DS_Store
 Thumbs.db
 package-lock.json
+
+# Browser test build output
+__tests__/browser/.dist/
