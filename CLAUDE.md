@@ -101,6 +101,10 @@ ensureGuidanceColumns()
 **Current migrations:**
 - `001_add_site_type_ux_columns` — adds `site_type`, `ux_score`, `ux_insights`; backfills from old JSONB
 - `002_create_ask_usage` — creates `ask_usage (user_id, month, ask_count)` table for Ask Cernly quota; uses `CREATE TABLE IF NOT EXISTS` so it is safe to run even if the table was previously created by runtime code
+- `003_add_rec_type_column` — `recommendations.rec_type` (`'group' | 'finding'`, default `'group'`). Required by `saveRecommendations`; nothing adds it at runtime
+- `004_create_site_preferences` — user-confirmed platform overrides per site
+
+Production application of 003/004 is **unverified** in this document — check `schema_migrations`.
 
 **⚠️ Migrations are NOT run automatically on DigitalOcean deploy.**
 
@@ -145,162 +149,32 @@ See `lib/store.js` for the complete exported API.
 
 ---
 
-## 4. Scan Pipeline
+## 4. Required Reading Before Changing a Subsystem
 
-**Entry point:** `POST /api/analyze` (`app/api/analyze/route.js`)
+These documents are authoritative. **Read the relevant one before modifying the code it covers**, and update it in the same change when a contract moves.
 
-**Verified execution order** (read directly from source):
-
-```
-1.  Auth (Clerk) — sign-in required; anonymous requests return 401
-2.  Scan limit pre-check — free plan: FREE_SCAN_LIMIT (3) scans/month (UTC)
-    └─ Checks subscription and monthly count in parallel; fails fast before analyzers
-3.  pg_advisory_try_lock — prevents duplicate concurrent scans for same user
-4.  Parallel analyzers (all four run concurrently via Promise.allSettled):
-    ├── runLighthouse()  → lib/analyzers/lighthouse.js  (PageSpeed Insights, mobile, 45s)
-    ├── runSeoAudit()    → lib/analyzers/seo.js
-    ├── runSslCheck()    → lib/analyzers/ssl.js
-    └── runA11yCheck()   → lib/analyzers/a11y.js
-5.  Score normalization + issue collection + assignIssueFingerprintIds()
-    └─ Issues sorted by severity: critical → warning → info → good
-6.  runAiSummary() and generateRecommendations() start concurrently
-    ├─ Summary: aiSummary, aiSummaryMeta, siteType (purpose), UX data, discoveries
-    └─ Recommendations: measured findings + enrichment (best-effort; errors return [])
-7.  Merge Summary results; derive platform only from completed SEO generator evidence
-8.  Release pg_advisory scan lock
-9.  saveReport()  ← persists report, scores, issues, AI summary, UX data
-    └─ Atomic advisory lock check prevents two free-plan scans racing through pre-check
-10. saveRecommendations()  ← only if report saved AND recommendations exist
-11. Stage 2: runAssessment()  ← awaited synchronously (~4–6 s additional latency)
-    └─ Runs AFTER saveRecommendations so top_opportunity fingerprints reference
-       confirmed DB entries. assessment_status: 'completed' | 'failed' | null
-12. Return { scores, issues, recommendations, reportId, reportSlug, assessment, ... }
-```
-
-Stage 2 (`runAssessment`) is awaited synchronously. Total latency includes analyzer time, the slower of Summary/enrichment, persistence, and Assessment. No end-to-end production latency or hosting request-budget guarantee has been established by the mocked regression tests.
-
-**Report access:** `GET /api/report?slug=xxx` (`app/api/report/route.js`)
-- Gate: owner OR `isPublic` OR a validated paid Stripe checkout session
-- Returns: `{ ...report, recommendations, isOwner }`
-
-**Phase 1 access and verification contract:**
-- Ask, Guided Fix, and Vision require sign-in and enforce the same owner/public-sharing policy through `lib/report-access.js`, before recommendation/cache access, AI calls, or annotation writes. Public report GET remains available anonymously; authenticated public-report viewers may use the AI endpoints. The validated checkout exception remains limited to report GET.
-- Annotation writes recheck ownership/public sharing atomically, so revoking sharing during generation prevents persistence and disclosure of the new annotations.
-- `/api/vision-debug` is disabled (404), with no report lookup or external calls.
-- Each analyzer records `auditResults`; `/api/analyze` stores these as `auditStatuses[category].findingResults` in the existing scores JSONB. No schema migration is required.
-- A missing finding requires its own explicit passing check in a completed source analyzer to be considered likely resolved. Missing/failed/manual/errored coverage is unable to verify. Lighthouse findings use Lighthouse check evidence, not HTML accessibility coverage.
-- Canonical finding IDs survive comparison history; ordinal duplicate IDs do not represent independently resolved audit types.
-- Unknown finding/recommendation targets never default to resolved. The verify endpoint requires a newer scan and maps targets through `lib/verification.js`.
-- Historical scans without per-check coverage remain readable and can show still-detected findings, but cannot prove resolution by absence. Run a new scan to obtain verification evidence. Previously persisted verification results are not retroactively recomputed.
-- Run `npm run test:phase1` for executable tests of the real handlers/helpers/analyzers/mappers. Node's experimental module mocks replace external I/O only. Validated locally with Node 22.23.4 (the production Node 22 major) and Node 25.2.1; no live database or AI calls are made by this command.
-
-**Phase 2 Summary reliability:**
-- Summary and recommendation enrichment start concurrently from measured analyzer output. Assessment remains after persistence. Summary uses a compact schema, 1,600 output tokens, and a 20-second request/body deadline; actual external service performance still needs live verification.
-- `aiSummaryMeta` reports completed/fallback with a stable reason and duration. It is stored as `summaryMeta` in existing `ai_insights` JSONB; old reports without it return null. The scan result labels deterministic fallback text as an automated summary, not AI analysis.
-- Run `npm run test:phase2` with Node 22 for executable regression tests. No schema migration or live database is required.
-
-**Phase 2 Vision normalization:**
-- Both PSI and Microlink captures pass through `lib/vision-image.js`: validate raster bytes, bound encoded/downloaded input (20 MiB / 40 million pixels), auto-orient, resize/compress to JPEG (long edge ≤1,536 px, ≤1.15 million pixels, ≤3 MiB decoded).
-- Exceptionally tall captures review a top-of-page region (at most four image widths tall) rather than shrinking the entire page into unreadable detail. Coverage is returned in `uxAnnotations.image` and disclosed in the report; the displayed overlay uses the identical normalized image sent to Vision. Original PSI captures remain in `lhData`.
-- Malformed/unsupported/oversized inputs fail before Vision API submission; streamed downloads stop at the input limit. Historical cached annotations are not regenerated automatically.
-
-**Phase 2 dependency evidence:**
-- `lib/lighthouse-evidence.js` extracts current `network-tree` and legacy `criticalrequestchain` details, including nested lists. Captured items preserve request IDs, parents, URLs, byte counts, path latency (ms), and legacy request durations (seconds converted to ms). Path latency is not treated as wasted time.
-- Traversal is bounded (20 captured requests, 1,000 visited objects, depth 100). Partial evidence is flagged; unknown totals remain null. Informational trees remain informational, not fabricated critical failures. Trees are not lost behind the ordinary 30-issue display cap.
-- Structured evidence and partial flags survive report/recommendation JSON persistence and flow to Ask, Guided Fix, and affected-resource rows. Ask returns an unavailable response if the requested finding/recommendation cannot be resolved, rather than answering as if it had retrieved that evidence. Existing full-context trimming and guidance-cache redesign remain separate backlog work.
-
-**Phase 2 platform evidence:**
-- `lib/platform.js` separates AI-estimated purpose categories from observed CMS declarations. The existing SEO fetch detects explicit head `meta[name=generator]` evidence for WordPress, Shopify, Wix, Squarespace, Webflow, Drupal, Joomla and Ghost. Conflicting declarations, unrelated assets, failed scans and unsupported markers produce unknown, not a guess.
-- Platform evidence is stored inside existing `seo_data` JSONB and derived on report reads. No schema migration or historical backfill is needed. Historical scans without this evidence receive platform-neutral guidance; a fresh scan is needed to collect it. Generator declarations are page observations, not proof of server configuration, installed versions or plugins; sites that hide their generator remain unknown.
-- Summary, Ask and Guided Fix consume this observed evidence separately from `siteType`. A one-time guidance prompt-version fingerprint invalidates previously cached plans with unsupported platform assumptions. General cache identity/persona concurrency remains backlog work.
-- Legacy tests that required purpose-as-CMS and blanket WordPress plugin claims were replaced with actual policy behavior checks; handler/prompt integration is covered in `phase2-platform-routes.test.mjs`.
-
-**Recommendation fingerprints** are stable identifiers like `performance-font-display`. Each recommendation carries a `finding_fingerprints[]` array (e.g. `['lh:font-display']`) that maps individual findings to their parent recommendation.
-
-**Finding fingerprint format:** `${source}:${auditId}` — e.g. `lh:font-display`
-
-See `lib/recommendations.js` for `RECOMMENDATION_GROUPS`, grouping logic, and prioritization.
-
----
-
-## 5. AI Architecture
-
-### Ask Cernly (`/api/ask`)
-
-**Route:** `app/api/ask/route.js`
-
-#### Model configuration
-
-**Model fallback chain** (verified from source — `MODEL_PREFERENCE` array in route):
-
-```javascript
-const MODEL_PREFERENCE = [
-  'claude-haiku-5-5',  // Primary — confirmed accessible 2026-10-26 (GET /v1/models + messages test)
-  'claude-sonnet-5-5', // Fallback — confirmed accessible 2026-10-26 (GET /v1/models + messages test)
-  // claude-3-5-sonnet-20241022 is NOT listed on this account — removed 2026-10-26
-];
-```
-
-**Important distinction:**
-- These model IDs are verified as present in source code.
-- Whether a given model is **available to the Anthropic account** must be confirmed by a live API request. A 400 response on the first model typically means the account does not have access to that model — not necessarily a malformed request. Check the `error.type` field in the response body to distinguish `model_not_found` from a genuine request error before treating it as a fallback signal.
-- To verify account-level model availability, make a minimal test request and inspect the response.
-
-#### Timeout budget
-
-- **Per-model timeout:** 25 s (`AbortSignal.timeout(25000)`)
-- **Maximum theoretical budget:** ~75 s (3 models × 25 s each, if all time out)
-- In practice, 400/404 failures are near-instant; the worst case is three consecutive timeouts.
-
-#### HTTP error handling
-
-| Status | Action |
+| If you are changing… | Read first |
 |---|---|
-| 400, 404 | Retry next model (model unavailable for this key) |
-| 429 | Retry next model (rate limit) |
-| 503, 529 | Retry next model (server-side load) |
-| 401 | Abort loop (invalid API key — same key will fail on all models) |
-| 403 | Abort loop (permissions) |
-| Other 4xx | Abort loop |
+| Scan pipeline, analyzers, report access, Ask, summary/assessment, persistence flow | [docs/architecture.md](docs/architecture.md) |
+| Finding IDs, severity, evidence extraction, recommendation groups, per-finding recs, Action Plan | [docs/findings-and-recommendations.md](docs/findings-and-recommendations.md) |
+| Guided Fix UI, `/api/guide-plan`, `lib/guidance.js`, `lib/static-guidance.js`, verification flow | [docs/guided-fix.md](docs/guided-fix.md) |
+| Anything that reverses or bends an earlier decision | [docs/architectural-decisions.md](docs/architectural-decisions.md) |
+| Before claiming a test, build or feature is broken or fixed | [docs/known-issues.md](docs/known-issues.md) |
 
-#### Context assembly
+Investigations live in `docs/investigations/` (dated, not maintained after the fact).
 
-1. Load report from DB by `reportId`
-2. Load recommendations separately via `getRecommendationsByReport()`
-3. If `findingFingerprintId` is provided, auto-resolve to parent `recFingerprint` via `finding_fingerprints[]`
-4. Build system prompt: scores, top recommendations (up to 6), matched rec with full evidence, focus finding, element context, assessment, active guided fix step
-5. Trim to 12,000-char limit if exceeded (logs original length before trim)
+## 5. Architectural Invariants
 
-**Correlation ID:** every request generates `reqId` (base36 timestamp + random suffix). All log lines carry `[Ask API] [reqId]`. Error responses include `_debug: { reqId, stage, ... }` — see diagnostics section for sanitization requirements.
+Breaking one of these needs explicit approval and a decision record.
 
-#### Context integrity rule
-
-**Ask Cernly must not present generic guidance as personalized analysis when it was asked a question that originated from a specific report, recommendation, finding, or affected element and the required context could not be retrieved.**
-
-If context retrieval fails:
-- The failure must be logged (verified: `console.error` at the catch block in `route.js`)
-- Report lookup failures fail closed before AI generation; context assembly errors return an unavailable response. A failed recommendation lookup still permits report-only context (remaining stabilization work).
-
-**Engineering requirement for future changes:** When `reportId` is present and context retrieval fails, the response must either:
-1. Retry or recover the context, or
-2. Clearly disclose to the user that it could not access their scan data and that its answer is therefore general rather than specific to their site
-
-Never silently substitute generic guidance for context-grounded analysis.
-
-### Guided Fix Plans (`/api/guide-plan`)
-
-**Route:** `app/api/guide-plan/route.js`
-
-- Authenticated only
-- Valid personas: `owner`, `cms-admin`, `developer` (`cms` is a legacy alias → normalized to `cms-admin`)
-- Cache key: `(recFingerprint, userId, persona, planFingerprint)` — content-addressed
-- Static fallback: `lib/static-guidance.js` (67 KB) if AI call fails or key is absent
-
-### AI Summary and Assessment
-
-`lib/analyzers/ai.js` — `runAiSummary()` and `runAssessment()`. `buildFallback()` used when `ANTHROPIC_API_KEY` is absent.
-
----
+1. **All SQL in `lib/store.js`.** Schema changes are additive; migrations are applied manually (§3).
+2. **Access before work.** Report-scoped endpoints authorize (`lib/report-access.js` or the PDF/report gates) before reading recommendations, caches, or calling AI.
+3. **Identity.** `canonicalFingerprintId` (`lh:<auditId>`, `<source>:<checkId>`) is the cross-scan identity. Recommendation fingerprints and finding fingerprints never substitute for each other. Rec-level scope is signalled by `_isRecLevelContext`.
+4. **Evidence, not invention.** Measured values flow verbatim to Ask, Guided Fix, the summary and the PDF; AI and static guidance never assert measurements absent from evidence. Missing evidence is stated, not filled.
+5. **Honest failure states.** Never present generic guidance as personalised analysis, never hide a failed generation behind a success label, and never let a workflow imply instructions were given when none were (see the Ask context-integrity rule in docs/architecture.md, and KI-3/KI-4 in docs/known-issues.md).
+6. **Verification needs positive evidence.** Only an explicit passing check in a completed analyzer counts as resolved.
+7. **One rendering path.** Fixtures and tests exercise production modules (e.g. the PDF fixture renders `ReportPDF.js`). **Regression tests import production code**; inline copies of production logic are not acceptable for new tests (KI-8).
+8. **Lighthouse input is Performance-only** (PSI default category). Do not rely on Lighthouse accessibility/SEO audits unless the request is changed deliberately.
 
 ## 6. Design System
 
@@ -383,6 +257,8 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 
 **Unit test framework:** Node.js built-in `assert/strict`. No Jest, Mocha, or other test runners.
 
+**Test environment:** standalone `.mjs` files run with `node --import ./lib/__tests__/alias-loader.mjs <file>`; several also require `ANTHROPIC_API_KEY=sk-test-fake` (fake key — fetch is mocked). `.test.mjs` files run under `node --experimental-test-module-mocks --import ./lib/__tests__/alias-loader.mjs --test`. A failure without the documented environment is not a product defect. Current real failures: [docs/known-issues.md](docs/known-issues.md#test-status-corrects-the-2026-11-28-list).
+
 **PDF report suite:** `npm run test:pdf`. Fixture PDFs for visual review: `node scripts/render-pdf-fixture.cjs` (renders through the production `ReportPDF.js`).
 
 **Run a unit test file:**
@@ -408,6 +284,7 @@ node __tests__/<filename>.mjs
 | `pdf-phase1.mjs` / `pdf-phase3-fixes.mjs` | PDF priority tasks, page size, assessment display filter (failed analyzers, stale free-form narrative) |
 | `pdf-render-parity.mjs` | Fixture generator and `/api/report/[slug]/pdf` share `ReportPDF.js`; renders fixtures and checks extracted text (needs `pdftotext`) |
 | `pdf-route-evidence.test.mjs` | Real PDF route handler (recommendations passed to render, access gate) and real a11y analyzer → PDF evidence disclosure |
+| `investigations/lcp-breakdown-repro.test.mjs` | **Characterization** of the LCP breakdown Guided Fix gap through the real analyzer → recommendations → guide-plan handler; asserts current behavior, to be flipped when fixed |
 | `ask-quota-integration.mjs` | **Real PostgreSQL** integration test for `reserveAskSlot()` — 120 concurrent reservations, quota 100; requires `DATABASE_URL`; not in CI |
 
 ### Browser-level testing
@@ -519,4 +396,6 @@ Update `CLAUDE.md` (and linked `/docs` files) whenever a change materially affec
 - Authentication or plan-gating logic
 - Test infrastructure
 
-For complex architecture detail, create `/docs/<topic>.md` and link from the relevant section above. Keep this root file concise enough to read at the start of a session.
+Architectural changes are incomplete without (1) the matching update to the relevant `docs/*.md` file, (2) a decision record in `docs/architectural-decisions.md` when a decision is made or reversed, (3) removal or addition of the matching `docs/known-issues.md` entry, and (4) a regression test that imports the production code.
+
+Keep this root file concise; subsystem detail belongs in `docs/`.
