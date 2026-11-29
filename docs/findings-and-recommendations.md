@@ -49,9 +49,11 @@ inferred from a null `fingerprintId` (ADR-008).
   non-numeric scores.
 
 > **Known gap** (known-issues KI-1, KI-2): Lighthouse 13 insights move between
-> `fail` (score 0), `pass` (1) and `informative` (null). The "insights are always `info`"
-> rule (ADR-010) is enforced only for the two allow-lists, so any other failing insight
-> is labelled `critical`.
+> `fail` (score 0), `pass` (1) and `informative` (null). Only the two allow-lists get `info`.
+> Any other failing insight is labelled `critical` and becomes a task, because severity and
+> remediation eligibility aren't separated. Per the 2026-11-29 review (ADR-010 revised,
+> ADR-019), the fix is a per-ID catalog, **not** a blanket "insights are informational"
+> rule.
 
 ### Cernly HTML analyzers
 
@@ -119,8 +121,12 @@ Evidence items are capped at 20 per finding, and `totalDetected` records the ful
 | Ungrouped, never emitted (informative or not applicable) | `interaction-to-next-paint`, `inp-breakdown-insight` (navigation), `dom-size-insight`, `third-parties-insight`, `user-timings`, `long-tasks`, `network-requests`, `network-server-latency`, `main-thread-tasks`, and the `diagnostics`, `metrics`, `screenshot-thumbnails`, `final-screenshot`, `script-treemap-data` and `resource-summary` audits |
 | Group prefixes Lighthouse 13 never emits (kept for older reports) | `render-blocking-resources`, `third-party-facades`, `no-document-write`, `uses-passive-event-listeners`, `uses-optimized-images`, `uses-responsive-images`, `uses-webp-images`, `efficiently-encode-images`, `image-size-responsive`, `uses-lazy-loading`, `image-aspect-ratio`, `uses-long-cache-ttl`, `time-to-first-byte`, `uses-rel-preconnect`, `uses-rel-preload`, `critical-request-chains`, `uses-text-compression`, `dom-size`, and all `lh:` accessibility prefixes |
 
-Regenerate this table when Lighthouse changes. The source is the `performance` category in
-Lighthouse's `core/config/default-config.js`.
+Regenerate this table when Lighthouse changes. The pinned source is
+`__tests__/fixtures/lighthouse-13.6-performance-audits.json`, extracted from Lighthouse's
+`core/config/default-config.js`. To print the live classification for every ID, including
+analyzer checks, from production code:
+`node --import ./lib/__tests__/alias-loader.mjs scripts/finding-coverage.mjs --md`.
+`architecture-invariants.test.mjs` pins the KI-3 and KI-10 sets, so drift fails `npm test`.
 
 ## 4. Prioritization and Action Plan
 
@@ -147,6 +153,10 @@ Lighthouse's `core/config/default-config.js`.
    `lib/recommendations.js`).
 4. **Evidence survives persistence.** `supporting_findings[].items`, `totalDetected`,
    `evidenceTruncated` and `evidenceLimitations` must reach Ask, Guided Fix and the PDF.
-5. **Planned (not implemented): a finding catalog.** Each ID gets a declared kind
-   (`remediation` / `evidence-dependent` / `diagnostic` / `metric`), and unknown IDs fail
-   safe. See investigations/2026-11-29.
+5. **Planned (accepted, not implemented): a finding catalog** (ADR-019,
+   `docs/phase1-plan.md` step 2).
+   - Severity is separate from remediation eligibility.
+   - Unknown IDs never become tasks automatically, but stay available as unclassified
+     evidence.
+   - Historical Lighthouse mappings are preserved.
+   - Verification strategy is declared per ID.

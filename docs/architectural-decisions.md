@@ -1,148 +1,243 @@
 # Architectural decisions
 
-These decisions were rebuilt from commit messages and the code on `main` at `7d293ce`
-(2026-11-29). Each entry gives the decision, why it was made, and the regression it was
-meant to prevent. If you reverse one, record the reversal here and update the linked tests.
+These decisions were rebuilt from commit messages and code (`main` at `7d293ce`), plus the
+Phase 0 review of 2026-11-29. Each entry lists:
 
-Format: **ADR-NNN — title** (commit, date) · Decision · Why · Prevents · Guarded by
+- **Decision**, **Why** and **Prevents**
+- **Modules:** the production code that implements it
+- **Enforced by:** tests that exercise production code. "Gap" means none yet.
+
+If you reverse a decision, record the reversal here, update its tests, and adjust
+`docs/known-issues.md`.
+
+Status: **Active** (in force) · **Accepted** (approved, not yet implemented) · **Revised**
+(changed by a later review).
 
 ---
 
-**ADR-001 — All SQL lives in `lib/store.js`; schema changes are additive** (`29a6b93`,
-2026-10-26, and earlier)
+### ADR-001 — All SQL lives in `lib/store.js`; schema changes are additive · Active
+`29a6b93` 2026-10-26 and earlier.
 - **Decision:**
   - `ensure*()` functions use `ADD COLUMN IF NOT EXISTS`.
-  - Tracked migrations live in `scripts/migrate.js` (001–004 as of this writing).
+  - Tracked migrations live in `scripts/migrate.js` (001–004).
   - Migrations are **not** run on DigitalOcean deploy.
 - **Why:** DO App Platform has no pre-deploy hook.
-- **Prevents:** assuming a committed migration is live.
-- **Guarded by:** the procedure in CLAUDE.md §3.
+- **Prevents:** assuming a committed migration is live; scattered SQL.
+- **Modules:** `lib/store.js`, `scripts/migrate.js`.
+- **Enforced by:** `phase1-store.test.mjs`, `phase2-*-store.test.mjs` (store behavior with `pg`
+  mocked). **Gap:** nothing stops SQL outside `store.js`.
 
-**ADR-002 — Verification requires positive evidence** (`7727357`, 2026-11-02)
-- **Decision:** a finding is "likely resolved" only when its own check `passed` in a
-  completed source analyzer. Missing, failed, manual, informative or errored checks mean
+### ADR-002 — Verification requires positive evidence · Active
+`7727357` 2026-11-02.
+- **Decision:** "likely resolved" only when the finding's own check `passed` in a completed
+  source analyzer. Missing, failed, manual, informative or errored checks mean
   `unable_to_verify`. Unknown targets never default to resolved.
-- **Why:** absence from a later scan isn't proof of a fix.
 - **Prevents:** false "fixed" claims.
-- **Guarded by:** `npm run test:phase1`.
+- **Modules:** `lib/comparison.js`, `lib/verification.js`, analyzer `auditResults`.
+- **Enforced by:** `phase1-verification.test.mjs`, `phase1-coverage.test.mjs`,
+  `verify-derive-status.test.mjs`.
+- **Known gap:** KI-7. Insights that are informative when good can never verify.
 
-**ADR-003 — Resolve the report slug to the integer ID before reading recommendations**
-(`3ebbfd6`, 2026-10-26)
-- **Decision:** `/api/guide-plan` and `/api/ask` resolve the slug through report lookup and
-  query `recommendations.report_id` with the integer PK.
-- **Prevents:** "invalid input syntax for type integer" being swallowed into an empty rec
-  list, which surfaced as a 404 or generic guidance.
-- **Guarded by:** handler tests in phase1.
+### ADR-003 — Resolve the slug to the integer report ID before reading recommendations · Active
+`3ebbfd6` 2026-10-26.
+- **Decision:** guide-plan, Ask and PDF query `recommendations.report_id` with the integer PK
+  from the authorized report.
+- **Prevents:** a type error swallowed into an empty rec list, which surfaced as 404s or
+  generic guidance.
+- **Modules:** `app/api/guide-plan/route.js`, `app/api/ask/route.js`,
+  `app/api/report/[slug]/pdf/route.js`.
+- **Enforced by:** `pdf-route-evidence.test.mjs` (recs queried with the resolved ID),
+  `phase1-access.test.mjs`.
 
-**ADR-004 — Never show unrelated evidence** (`b8ae005`, `481bd38`, 2026-10-30)
-- **Decision:** Guided Fix shows only the selected finding's items. When it has none, say
-  so; never fall back to sibling findings.
+### ADR-004 — Never show unrelated evidence · Active
+`b8ae005`, `481bd38` 2026-10-30.
+- **Decision:** Guided Fix shows only the selected finding's items. With none, it says so and
+  doesn't substitute sibling findings.
 - **Prevents:** a CSS finding showing a video file as "affected".
+- **Modules:** `app/report/[slug]/GuidedFix.js` (`AffectedElements` filtering).
+- **Enforced by:** `guided-fix-evidence-regression.mjs`. Browser coverage pending (KI-13).
 
-**ADR-005 — Per-finding recs resolve static plans through their parent group**
-(`b8ae005`, `201086f`, 2026-10-30 / 11-04)
-- **Decision:** `FINDING_TO_GROUP` is a reverse map built from `findingPrefixes`.
-  `buildStaticPlan` retries with the parent group when `group_key` is null or equals the
-  fingerprint (legacy self-referencing rows).
-- **Prevents:** the "Detailed guidance is not yet available" bare fallback for findings
-  that *do* belong to a group.
-- **Limitation:** it can't help findings with no group. That gap is the root cause in
-  investigations/2026-11-29.
+### ADR-005 — Per-finding recs resolve static plans through their parent group · Active
+`b8ae005`, `201086f`.
+- **Decision:** `FINDING_TO_GROUP` is built from `findingPrefixes`. `buildStaticPlan` retries
+  with the parent group when `group_key` is null or self-referencing.
+- **Prevents:** the bare fallback for findings that *do* belong to a group.
+- **Limitation:** it can't help findings with no group (KI-3).
+- **Modules:** `lib/guidance.js`, `lib/static-guidance.js`, `lib/recommendations.js`.
+- **Enforced by:** `architecture-invariants.test.mjs` (every grouped finding stored as a
+  legacy per-finding rec resolves to a static plan).
 
-**ADR-006 — Truncated AI output is never parsed or cached** (`8aa0b60`, `4f98107`,
-2026-10-30)
+### ADR-006 — Truncated AI output is never parsed or cached · Active
+`8aa0b60`, `4f98107` 2026-10-30.
 - **Decision:**
   - `GUIDANCE_MAX_TOKENS` is 4096.
-  - Check `stop_reason: max_tokens` before `JSON.parse`, and fall back with a labelled
-    reason.
-  - `getGuidancePlan` must not select columns that don't exist (that bug turned every read
-    into a cache miss).
-- **Guarded by:** `guidance-truncation-regression.mjs`. **Note:** it copies the logic it
-  tests; see KI-8.
+  - Check `stop_reason: max_tokens` before `JSON.parse`.
+  - A guide-plan cache read must not select missing columns.
+- **Modules:** `lib/guidance.js`, `app/api/guide-plan/route.js`, `lib/store.js`.
+- **Enforced by:** `guidance-truncation-regression.mjs` (real `generateGuidancePlan` and
+  handler; mutation-checked: removing the guard fails A and F).
+- **Related gap:** KI-16. A static *substitute* is cached after AI failure.
 
-**ADR-007 — Recommendation and finding identities never mix** (`2e2c10f`, 2026-11-14)
-- **Decision:**
-  - Action Plan tasks carry a real finding `fingerprintId` or `null`, never the rec
-    fingerprint.
-  - Ask never receives a rec fingerprint as `findingFingerprintId`.
-  - Category badges come from `rec.category`.
-  - `/api/ask` validates the finding ID before reserving quota.
-- **Prevents:** empty affected elements, Ask 422s that consumed quota, and wrong badges.
+### ADR-007 — Recommendation and finding identities never mix · Active
+`2e2c10f` 2026-11-14.
+- **Decision:** Action Plan tasks carry a real finding ID or `null`, never a rec fingerprint.
+  Ask never receives a rec fingerprint as `findingFingerprintId`. `/api/ask` validates the
+  finding before reserving quota.
+- **Modules:** `lib/priority-tasks.js`, `lib/ask-context.js`, `app/api/ask/route.js`.
+- **Enforced by:** `architecture-invariants.test.mjs`, `chip-context-regression.mjs`,
+  `guided-fix-rec-identity.mjs`, `ask-api-resilience.mjs`.
 
-**ADR-008 — Scope comes from `_isRecLevelContext`, not nullness** (`e8ca436`, 2026-11-14)
-- **Decision:** rec-backed tasks set `_isRecLevelContext: true`. Guided Fix evidence
-  filtering, Ask scope and `guide-plan` `focusIssue` all read the flag.
-- **Prevents:** a representative finding silently narrowing rec-level context.
+### ADR-008 — Scope comes from `_isRecLevelContext`, not nullness · Active
+`e8ca436` 2026-11-14.
+- **Decision:** rec-backed tasks set `_isRecLevelContext: true`. Evidence filtering, Ask scope
+  and guide-plan `focusIssue` read the flag.
+- **Modules:** `lib/priority-tasks.js`, `lib/ask-context.js`, `GuidedFix.js`.
+- **Enforced by:** `architecture-invariants.test.mjs`, `chip-context-regression.mjs` (the
+  inline copy it replaced had drifted on exactly this rule), `guided-fix-rec-identity.mjs`.
 
-**ADR-009 — Work items are keyed by recommendation** (`68e1cef`, 2026-11-14)
+### ADR-009 — Work items are keyed by recommendation · Active
+`68e1cef` 2026-11-14.
 - **Decision:** status writes use the rec fingerprint. Legacy finding-keyed items are read
-  conservatively (least-committed status wins) and never deleted.
-- **Prevents:** Action Plan and Guided Fix disagreeing on status.
+  conservatively and never deleted.
+- **Modules:** `app/api/work-items`, `ReportClient.js`, `lib/store.js`.
+- **Enforced by:** `action-plan-dedup.mjs` (**partly a copy**, KI-25).
 
-**ADR-010 — Lighthouse insight audits are diagnostic, severity `info`** (`4dd4a54`,
-2026-11-05)
-- **Decision:** insight audits with extractable evidence pass the score filter, but their
-  severity is always `info` and they carry `diagnostic: true`.
-- **Prevents:** informational insights becoming critical tasks.
-- **Discrepancy:** only enforced for `INSIGHT_LIST_AUDITS` ∪ `INSIGHT_TABLE_AUDITS`.
-  Failing insights outside those lists (`lcp-breakdown-insight` and others) score 0 and
-  become `critical` (KI-1).
+### ADR-010 — Lighthouse insight severity · Revised 2026-11-29
+`4dd4a54` 2026-11-05.
+- **Original decision:** allow-listed insights with extractable evidence pass the score
+  filter, with severity always `info` and `diagnostic: true`.
+- **Revision (owner review):** there's **no blanket rule that every Lighthouse insight is
+  informational.**
+  - Severity is a measurement of the finding.
+  - Whether a finding becomes an Action Plan / Guided Fix task is a separate eligibility
+    decision, declared per finding ID in the catalog (ADR-019).
+  - The allow-list behavior stays as is until Phase 1 replaces it.
+- **Modules:** `lib/analyzers/lighthouse.js`, `lib/insight-evidence.js`.
+- **Enforced by:** `insight-evidence-extraction.mjs`; characterization of the gap in
+  `architecture-invariants.test.mjs` and `investigations/lcp-breakdown-repro.test.mjs`
+  (KI-1).
 
-**ADR-011 — Static plans may branch on measured evidence; they never assert unmeasured
-values** (`68e1cef`, 2026-11-14)
-- **Decision:** the server-performance step 1 branches on TTFB (< 600 ms, ≥ 600 ms,
-  unknown).
-- **Prevents:** "your server is slow" claims without a measurement.
-- **Guarded by:** `static-guidance-evidence.mjs`.
+### ADR-011 — Static plans may branch on measured evidence; never assert unmeasured values · Active
+`68e1cef`.
+- **Modules:** `lib/static-guidance.js`.
+- **Enforced by:** `static-guidance-evidence.mjs`.
 
-**ADR-012 — Per-finding recommendations** (`ee2aa9b`, 2026-10-30)
+### ADR-012 — Per-finding recommendations · Active
+`ee2aa9b` 2026-10-30.
 - **Decision:**
-  - Each unmatched critical/warning canonical finding gets a persisted
-    `rec_type: 'finding'` rec.
-  - These recs are excluded from scan-time AI enrichment for cost; guidance is generated
-    on demand by `/api/guide-plan`.
-  - The bare fallback returns an honest unavailable state.
-  - Migration `003_add_rec_type_column`.
-- **Prevents:** critical findings with no Action Plan presence.
-- **Consequence not addressed then:** Lighthouse per-finding recs have no actions, no
-  template and often no evidence, so guidance depends entirely on one AI call (KI-3).
+  - Each unmatched critical/warning canonical finding gets a `rec_type: 'finding'` rec, with
+    `group_key` null on save and read.
+  - These recs are excluded from scan-time AI enrichment; guidance is generated on demand.
+  - Migration 003.
+- **Consequence:** Lighthouse per-finding recs depend on one AI call (KI-3).
+- **Modules:** `lib/recommendations.js`, `lib/store.js`, `app/api/guide-plan/route.js`.
+- **Enforced by:** `finding-rec-architecture.mjs`, `group-key-regression.mjs` (store round
+  trip with `pg` mocked).
 
-**ADR-013 — One access policy for AI endpoints** (`7727357`, 2026-11-02)
-- **Decision:** Ask, Guided Fix and Vision authorize through `lib/report-access.js` (owner
-  or public) before any recommendation read, cache read, AI call or write. Checkout-session
-  access applies only to report GET and PDF.
-- **Guarded by:** `test:phase1`.
+### ADR-013 — One access policy for AI endpoints · Active (conflict open)
+`7727357` 2026-11-02.
+- **Decision:** Ask, Guided Fix and Vision authorize through `lib/report-access.js` before any
+  recommendation read, cache read, AI call or write.
+- **Open conflict (KI-20):** `1b3d7d8` made Vision owner-only, against this ADR and its test.
+- **Modules:** `lib/report-access.js` and the three routes.
+- **Enforced by:** `phase1-access.test.mjs` (one registered known failure, KI-20).
 
-**ADR-014 — Observed platform evidence is separate from AI site purpose** (`7988806`,
-2026-11-02)
-- **Decision:** the CMS comes only from explicit `meta[name=generator]` evidence. A
-  prompt-version tag in `derivePlanFingerprint` invalidated plans built on assumed
-  platforms.
-- **Prevents:** WordPress-plugin advice for sites that aren't WordPress.
+### ADR-014 — Observed platform evidence is separate from AI site purpose · Active
+`7988806`.
+- **Modules:** `lib/platform.js`, `lib/guidance.js`, `app/api/ask/route.js`.
+- **Enforced by:** `phase2-platform*.test.mjs`, `platform-detection.mjs`.
 
-**ADR-015 — Summary fallback provenance** (`2a35bf7`, 2026-11-02)
-- **Decision:** a deterministic fallback summary is labelled as automated, not AI.
-  `aiSummaryMeta` records completed or fallback, with a reason.
+### ADR-015 — Summary fallback provenance · Active
+`2a35bf7`.
+- **Modules:** `lib/analyzers/ai.js`, `lib/store.js`.
+- **Enforced by:** `phase2-summary*.test.mjs`.
 
-**ADR-016 — Measured dependency evidence end to end** (`213a0b9`, 2026-11-02)
-- **Decision:** network-tree and critical-chain evidence is bounded, flagged when partial,
-  and survives persistence into Ask, Guided Fix and the rows showing affected resources.
+### ADR-016 — Measured dependency evidence end to end · Active
+`213a0b9`.
+- **Modules:** `lib/lighthouse-evidence.js`, `lib/recommendations.js`, `app/api/ask/route.js`.
+- **Enforced by:** `phase2-dependency*.test.mjs`, `phase2-evidence-ask.test.mjs` (one known
+  failure, KI-21).
 
-**ADR-017 — The PDF renders through production components** (`5dfc4dc`, 2026-11-28)
+### ADR-017 — The PDF renders through production components · Active
+`5dfc4dc` 2026-11-28.
+- **Modules:** `app/api/report/[slug]/pdf/*`, `scripts/render-pdf-fixture.cjs`.
+- **Enforced by:** `npm run test:pdf` (`pdf-render-parity.mjs`, `pdf-route-evidence.test.mjs`).
+
+### ADR-018 — Tests exercise production code; one harness; registered known failures · Active
+Phase 0, 2026-11-29.
 - **Decision:**
-  - The fixture generator requires the same `ReportPDF.js` the route uses.
-  - The route loads recommendations, scoped to the report and only after the access gate.
-  - The cover shows free-form narrative on partial scans only when its coverage record
-    can verify it.
-- **Prevents:** fixtures hiding production defects.
-- **Guarded by:** `npm run test:pdf`.
+  - Regression tests import production modules. Only I/O is mocked: Clerk, `pg`, `fetch`,
+    module boundaries via `node:test` module mocks.
+  - When logic lives inside a JSX component, extract it verbatim into a plain module the
+    component imports, e.g. `lib/rec-map.js` and `lib/ask-context.js`.
+  - Source-text checks are allowed only as clearly labelled structural guards (removed
+    workarounds stay removed), never as behavior coverage.
+  - `npm test` (`scripts/run-tests.mjs`) runs every file with a fixed environment and compares
+    results test-by-test against `__tests__/known-failures.json`. New failures and unexpected
+    passes both fail the run.
+  - Tests are never weakened to pass. Fixtures that contradict an external contract are
+    corrected; assertions encoding a superseded product decision are registered with a
+    diagnosis for owner review.
+- **Why:** seven Guided Fix/Ask tests and the PDF fixture passed while production regressed.
+- **Modules:** `scripts/run-tests.mjs`, `__tests__/helpers/pg-mock.mjs`.
+- **Enforced by:** the harness itself (registry self-check verified on 2026-11-29).
+
+### ADR-019 — Finding catalog: severity separate from remediation eligibility · Accepted (Phase 1)
+Owner review 2026-11-29.
+- **Decision:**
+  - One catalog entry per finding ID. Severity is separate from remediation eligibility.
+  - **Unknown IDs never become Action Plan tasks automatically.** Their analyzer results stay
+    available as unclassified evidence.
+  - **Historical Lighthouse mappings are preserved.**
+  - Verification strategy is declared per ID: check-based, measured improvement,
+    threshold-based, or manual.
+  - The catalog must cover every finding the analyzers currently emit, not only the
+    Lighthouse IDs in KI-3.
+- **Plan:** `docs/phase1-plan.md` step 2.
+- **Enforced by (planned):** a catalog exhaustiveness test against
+  `__tests__/fixtures/lighthouse-13.6-performance-audits.json` and `analyzerChecks()`.
+
+### ADR-020 — LCP is a measured outcome; its causes map to existing remediations · Accepted (Phase 1)
+Owner review 2026-11-29.
+- **Decision:**
+  - Extract the full LCP phase evidence and the LCP element.
+  - Don't create a remediation task that duplicates an existing one (server-performance,
+    request-chain, image-optimization, render-blocking, resource-efficiency).
+  - Don't assume the longest phase is the biggest opportunity. Use measurements and
+    supporting evidence.
+- **Plan:** `docs/phase1-plan.md` step 3.
+
+### ADR-021 — Explicit guidance availability; no Verify without instructions · Accepted (Phase 1)
+Owner review 2026-11-29.
+- **Decision:**
+  - The guide-plan API reports `ai`, `static` or `unavailable`, with a reason class:
+    retryable generation failure, unsupported finding, or insufficient evidence.
+  - Personalized guidance is distinguished from standard guidance.
+  - Continue to Verify requires usable instructions.
+  - No Guided Fix for standalone diagnostic or metric findings, while explanation and Ask
+    entry points stay.
+  - Allowance consumption on failed generation is reviewed (KI-18).
+  - Verification outcomes are honest when automated verification isn't possible.
+- **Plan:** `docs/phase1-plan.md` step 4.
+
+### ADR-022 — Historical reports: read-time classification without destructive change · Accepted (Phase 1)
+Owner review 2026-11-29.
+- **Decision:** read-time classification is allowed. Unrestricted regrouping of stored
+  recommendations is not. Preserve stored:
+  - measurements
+  - finding and recommendation identities
+  - progress and saved guidance
+  - conversation context
+
+  No backfill, identity migration or destructive change without explicit approval. Report,
+  Action Plan, Guided Fix, Ask and PDF must stay consistent.
+- **Plan:** `docs/phase1-plan.md` step 5.
 
 ---
 
 ## Principle behind recurring regressions
 
-Most earlier Guided Fix fixes (ADR-004/005/006/007/008) had tests that **re-implement the
-logic they check**. The PDF work (ADR-017) showed the alternative: test the real module and
-the real handler, with only I/O mocked.
-
-The decision going forward: **regression tests must exercise production code.**
+Most earlier Guided Fix fixes had tests that re-implemented the logic they checked. In
+Phase 0, two of those copies had already drifted from production
+(`chip-context-regression`: ADR-008 scope; `ask-api-resilience`: model list), and two
+"pre-existing failures" were harness errors. ADR-018 is the response.

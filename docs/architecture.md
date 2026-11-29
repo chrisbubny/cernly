@@ -67,6 +67,7 @@ Stage 2 (`runAssessment`) is awaited synchronously. Total latency includes analy
 
 **Phase 1 access and verification contract:**
 - Ask, Guided Fix, and Vision require sign-in and enforce the same owner/public-sharing policy through `lib/report-access.js`, before recommendation/cache access, AI calls, or annotation writes. Public report GET remains available anonymously; authenticated public-report viewers may use the AI endpoints. The validated checkout exception remains limited to report GET.
+  - **Open conflict (KI-20, 2026-11-29):** `/api/vision` has been owner-only since `1b3d7d8` (2026-11-04), which contradicts the sentence above and `phase1-access.test.mjs`. Owner decision pending.
 - Annotation writes recheck ownership/public sharing atomically, so revoking sharing during generation prevents persistence and disclosure of the new annotations.
 - `/api/vision-debug` is disabled (404), with no report lookup or external calls.
 - Each analyzer records `auditResults`; `/api/analyze` stores these as `auditStatuses[category].findingResults` in the existing scores JSONB. No schema migration is required.

@@ -159,22 +159,26 @@ These documents are authoritative. **Read the relevant one before modifying the 
 | Finding IDs, severity, evidence extraction, recommendation groups, per-finding recs, Action Plan | [docs/findings-and-recommendations.md](docs/findings-and-recommendations.md) |
 | Guided Fix UI, `/api/guide-plan`, `lib/guidance.js`, `lib/static-guidance.js`, verification flow | [docs/guided-fix.md](docs/guided-fix.md) |
 | Anything that reverses or bends an earlier decision | [docs/architectural-decisions.md](docs/architectural-decisions.md) |
+| Tests, the harness, known failures, live checks | [docs/testing.md](docs/testing.md) |
 | Before claiming a test, build or feature is broken or fixed | [docs/known-issues.md](docs/known-issues.md) |
+| Planned work (approved direction, not yet implemented) | [docs/phase1-plan.md](docs/phase1-plan.md) |
 
 Investigations live in `docs/investigations/` (dated, not maintained after the fact).
 
 ## 5. Architectural Invariants
 
-Breaking one of these needs explicit approval and a decision record.
+Breaking one needs explicit approval and a decision record. "Enforced by" lists tests that exercise production code (`npm test`).
 
-1. **All SQL in `lib/store.js`.** Schema changes are additive; migrations are applied manually (§3).
-2. **Access before work.** Report-scoped endpoints authorize (`lib/report-access.js` or the PDF/report gates) before reading recommendations, caches, or calling AI.
-3. **Identity.** `canonicalFingerprintId` (`lh:<auditId>`, `<source>:<checkId>`) is the cross-scan identity. Recommendation fingerprints and finding fingerprints never substitute for each other. Rec-level scope is signalled by `_isRecLevelContext`.
-4. **Evidence, not invention.** Measured values flow verbatim to Ask, Guided Fix, the summary and the PDF; AI and static guidance never assert measurements absent from evidence. Missing evidence is stated, not filled.
-5. **Honest failure states.** Never present generic guidance as personalised analysis, never hide a failed generation behind a success label, and never let a workflow imply instructions were given when none were (see the Ask context-integrity rule in docs/architecture.md, and KI-3/KI-4 in docs/known-issues.md).
-6. **Verification needs positive evidence.** Only an explicit passing check in a completed analyzer counts as resolved.
-7. **One rendering path.** Fixtures and tests exercise production modules (e.g. the PDF fixture renders `ReportPDF.js`). **Regression tests import production code**; inline copies of production logic are not acceptable for new tests (KI-8).
-8. **Lighthouse input is Performance-only** (PSI default category). Do not rely on Lighthouse accessibility/SEO audits unless the request is changed deliberately.
+| # | Invariant | Production modules | Enforced by |
+|---|---|---|---|
+| 1 | **All SQL in `lib/store.js`**; schema changes additive; migrations applied manually (§3) | `lib/store.js`, `scripts/migrate.js` | `phase1-store`, `phase2-*-store` · gap: no guard against SQL elsewhere |
+| 2 | **Access before work** — authorize before reading recommendations/caches or calling AI | `lib/report-access.js`, report/PDF/Ask/guide-plan/vision routes | `phase1-access`, `pdf-route-evidence` |
+| 3 | **Identity** — `canonicalFingerprintId` (`lh:<auditId>`, `<source>:<checkId>`) is the cross-scan identity; rec and finding fingerprints never substitute; rec-level scope via `_isRecLevelContext` | `lib/scoring.js`, `lib/priority-tasks.js`, `lib/rec-map.js`, `lib/ask-context.js` | `architecture-invariants`, `chip-context-regression`, `guided-fix-rec-identity`, `fixcard-rec-matching` |
+| 4 | **Evidence, not invention** — measured values flow verbatim; guidance never asserts unmeasured values; missing evidence is stated | `lib/guidance.js` (`validatePlan`), `lib/static-guidance.js`, `app/api/ask/route.js` | `static-guidance-evidence`, `phase2-evidence-ask`, `chip-context-regression` · gap: KI-2, KI-5 |
+| 5 | **Honest failure states** — no generic guidance presented as personalised, no failure behind a success label, no workflow implying instructions that were not given | `GuidedFix.js`, `/api/guide-plan`, `/api/ask` | `guidance-truncation-regression`, `ask-api-resilience` · **not yet enforced:** KI-3, KI-4, KI-16, KI-17 (Phase 1) |
+| 6 | **Verification needs positive evidence** — only an explicit passing check in a completed analyzer counts as resolved | `lib/comparison.js`, `lib/verification.js` | `phase1-verification`, `verify-derive-status` · gap: KI-7 |
+| 7 | **One rendering path / production-code tests** — fixtures and tests exercise production modules | `scripts/run-tests.mjs`, `ReportPDF.js` | `pdf-render-parity`; ADR-018 · remaining copies: KI-25 |
+| 8 | **Lighthouse input is Performance-only** (PSI default category) | `lib/analyzers/lighthouse.js` | `architecture-invariants` |
 
 ## 6. Design System
 
@@ -242,8 +246,8 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 ### Before declaring completion
 
 1. Run `npm run lint` and `npm run build`.
-2. Run relevant unit tests: `node __tests__/<file>.mjs`
-3. Run relevant browser-level tests (see §8).
+2. Run `npm test` (or `npm test -- <filter>` while iterating; the full run before completion) and report its summary line.
+3. Run relevant browser-level tests when available (§8; Playwright not yet installed).
 4. Verify affected API contracts.
 5. Verify the user journey in a running application when environment permits.
 6. Confirm deployment status if access exists.
@@ -255,67 +259,15 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 
 ## 8. Testing
 
-**Unit test framework:** Node.js built-in `assert/strict`. No Jest, Mocha, or other test runners.
+**Run `npm test`** — the unified harness runs every test file with the correct environment and compares results test-by-test against `__tests__/known-failures.json`. Any NEW FAIL or UNEXPECTED PASS fails the run. Full rules, commands, live checks and the test index: [docs/testing.md](docs/testing.md).
 
-**Test environment:** standalone `.mjs` files run with `node --import ./lib/__tests__/alias-loader.mjs <file>`; several also require `ANTHROPIC_API_KEY=sk-test-fake` (fake key — fetch is mocked). `.test.mjs` files run under `node --experimental-test-module-mocks --import ./lib/__tests__/alias-loader.mjs --test`. A failure without the documented environment is not a product defect. Current real failures: [docs/known-issues.md](docs/known-issues.md#test-status-corrects-the-2026-11-28-list).
+- Unit framework: Node built-in `node:test` / `assert/strict`. No Jest or Mocha.
+- **Tests import production code**; mock only I/O (Clerk, `pg` via `__tests__/helpers/pg-mock.mjs`, `fetch`). Logic inside JSX components is extracted verbatim into plain modules and tested there. Source-text checks are labelled structural guards only (ADR-018).
+- **Never weaken a test to make it pass.** Register superseded assertions with a diagnosis; fix fixtures only when they contradict an external contract.
+- Mocked passes do not establish live AI behavior (`npm run test:guidance-live`) or production state. Browser tests (Playwright) are not yet installed — KI-13.
+- Do not claim tests passed unless they were executed; report the harness summary line.
 
-**PDF report suite:** `npm run test:pdf`. Fixture PDFs for visual review: `node scripts/render-pdf-fixture.cjs` (renders through the production `ReportPDF.js`).
-
-**Run a unit test file:**
-```bash
-node __tests__/<filename>.mjs
-```
-
-**Unit test files** (verified from `__tests__/`):
-
-| File | Coverage |
-|---|---|
-| `recommendations.test.mjs` | Recommendation grouping and prioritization |
-| `scoring.test.mjs` | Score calculation |
-| `regressions.test.mjs` | Regression guard for previously fixed bugs |
-| `stage0-5.test.mjs` | Scan pipeline stages |
-| `milestone1.test.mjs` | Milestone 1 feature set |
-| `ask-api-resilience.mjs` | Ask API model fallback, auth abort, timeout, empty response, rec failure |
-| `chip-context-regression.mjs` | Finding chip → Ask Cernly context forwarding |
-| `group-key-regression.mjs` | Recommendation group key stability |
-| `a11y-element-evidence.mjs` | Accessibility element evidence collection |
-| `items-persistence.mjs` | Work item persistence |
-| `alias-hooks.mjs` / `alias-loader.mjs` | Module alias resolution |
-| `pdf-phase1.mjs` / `pdf-phase3-fixes.mjs` | PDF priority tasks, page size, assessment display filter (failed analyzers, stale free-form narrative) |
-| `pdf-render-parity.mjs` | Fixture generator and `/api/report/[slug]/pdf` share `ReportPDF.js`; renders fixtures and checks extracted text (needs `pdftotext`) |
-| `pdf-route-evidence.test.mjs` | Real PDF route handler (recommendations passed to render, access gate) and real a11y analyzer → PDF evidence disclosure |
-| `investigations/lcp-breakdown-repro.test.mjs` | **Characterization** of the LCP breakdown Guided Fix gap through the real analyzer → recommendations → guide-plan handler; asserts current behavior, to be flipped when fixed |
-| `ask-quota-integration.mjs` | **Real PostgreSQL** integration test for `reserveAskSlot()` — 120 concurrent reservations, quota 100; requires `DATABASE_URL`; not in CI |
-
-### Browser-level testing
-
-Unit tests cannot verify the complete user journey through the browser. Critical flows must also be covered by browser-level tests.
-
-**Framework:** Playwright is the recommended framework if adopted (**UNVERIFIED** — not yet confirmed as installed; check `package.json` before assuming it is available). If Playwright is not yet installed, document that requirement as a gap and prioritize adding it.
-
-**Flows requiring browser-level coverage:**
-
-| Flow | What to verify |
-|---|---|
-| Ask Cernly — chip click | Clicking a contextual question chip sends `findingFingerprintId` in the POST body; response contains evidence-specific text, not generic guidance |
-| Ask Cernly — report context | `reportId` is included; response references actual domain/findings from that report |
-| Guided Fix — initialization | Plan generates for each persona; steps render correctly |
-| Guided Fix — progress persistence | Completing a step persists to DB; page reload preserves state |
-| Scan → report | Submitting a URL produces a report with scores and at least one recommendation |
-| Auth gate | Unauthenticated users cannot access `/dashboard`; scan limit is enforced for free plan |
-
-### Verification tiers — keep these separate
-
-| Tier | What it establishes |
-|---|---|
-| Unit test (`.mjs`) | Helper logic, classification, data transformation |
-| Browser test (Playwright) | Full user journey, rendering, API integration |
-| Live AI integration test | Actual Anthropic API connectivity (run separately, not in CI) |
-| Manual production check | Feature working at cernly.ai with real data |
-
-**Mocked AI tests do not establish live Anthropic connectivity.** Maintain separate live integration tests (not run in CI) to verify that the API key is valid, the account can reach the configured models, and responses are non-empty. Never conflate passing mocked tests with confirmed production AI functionality.
-
-Do not claim tests passed unless they were actually executed.
+**Critical flows still needing browser coverage:** Ask chip → `findingFingerprintId` and evidence-specific answer; Ask report context; Guided Fix initialization per persona; Guided Fix progress persistence across reload; Guided Fix availability states and Verify gating; scan → report; auth gate and free-plan scan limit.
 
 ---
 
@@ -341,7 +293,7 @@ Do not apply speculative fixes in sequence without diagnosing the root cause.
 This field is returned to the browser and visible in DevTools. It must be kept safe:
 
 - **Never include** in `_debug`: full prompt text, DB error messages, SQL queries, credentials, API keys, auth tokens, raw exception stack traces, or user PII.
-- `lastErr` (set to the last error message string) **may leak internal error detail** if a DB or network error message reaches it. Review any change that expands what is placed into `lastErr` or `_debug` before shipping.
+- `lastErr` (set to the last error message string) **does leak internal error detail** today, as does `_debug.error` on `unexpected_error` (KI-17, characterized in `ask-api-resilience`). Review any change that expands what is placed into `lastErr` or `_debug` before shipping.
 - `errorType` comes from the Anthropic error response body (`error.type`) — safe to include.
 - `reqId` is a random identifier — safe to include.
 - `stage` is a hardcoded string constant — safe to include.

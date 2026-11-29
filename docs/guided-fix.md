@@ -121,6 +121,9 @@ Plan shape: `{ planFingerprint, generatedAt, evidenceSummary, steps[{ id, title,
 - **Isolation.** Plans are per user and per report. A rescan creates new recommendation rows,
   so plans are regenerated.
 - **What's never cached:** bare fallbacks, truncated responses and failed validations.
+- **Discrepancy (KI-16).** When AI fails for a group rec, the **static substitute is cached**
+  under the current `planFingerprint`. Later requests return it from cache even after AI
+  recovers. Characterized in `guidance-truncation-regression.mjs`.
 
 > CLAUDE.md previously described the cache key as `(recFingerprint, userId, persona,
 > planFingerprint)`. The above is the actual structure.
