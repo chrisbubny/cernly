@@ -154,7 +154,7 @@ analyzer checks, from production code:
 4. **Evidence survives persistence.** `supporting_findings[].items`, `totalDetected`,
    `evidenceTruncated` and `evidenceLimitations` must reach Ask, Guided Fix and the PDF.
 5. **Planned (accepted, not implemented): a finding catalog** (ADR-019,
-   `docs/phase1-plan.md` step 2).
+   `docs/phase1-plan.md` old step 2).
    - Severity is separate from remediation eligibility.
    - Unknown IDs never become tasks automatically, but stay available as unclassified
      evidence.

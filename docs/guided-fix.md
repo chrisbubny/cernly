@@ -13,11 +13,14 @@ intended contract, it's marked **Discrepancy**, with a link to known-issues.
 | Where | Condition | What is passed |
 |---|---|---|
 | Findings tab row ("Help me fix this") | finding is critical/warning **and** a recommendation matched via `recMap` (rec fingerprint or any `finding_fingerprints` entry) | `rec`, raw finding (no `_isRecLevelContext`) |
-| Findings/Action Plan card: "Guide me through this fix" and the "How do I fix…" chip | `rec` is non-null | `rec`, the issue or task |
+| Action Plan card: "Guide me through this fix" and the "How do I fix…" chip | `rec` is non-null | `rec`, the task |
 | Action Plan task | from `buildPriorityTasks`; rec-backed tasks carry `_isRecLevelContext: true` | `task._rec`, the task |
 | Resume banner | an in-progress work item exists | the stored rec |
 
-Without a rec there's no Guided Fix entry; the chip goes to Ask instead. **Every critical
+The Ask Cernly chips ("Why is this happening?", "Explain this in simpler terms", …) exist only
+on Action Plan cards, not on Findings rows. A chip on a rec-backed card sends rec-level
+context (`recFingerprint`, no `findingFingerprintId`; ADR-008); browser test
+`guided-fix.spec.mjs`. Without a rec there's no Guided Fix entry; the chip goes to Ask instead. **Every critical
 or warning finding without a group gets a per-finding rec**
 (findings-and-recommendations §3), so all of them get an entry, diagnostic findings
 included.
@@ -26,8 +29,16 @@ included.
 
 `STEPS` are Understand → Prepare (choose role) → Fix → Verify.
 
-- **Progress.** Stored in `work_items.guide_progress` (`step`, `role`, `completedSteps`) via
-  `PATCH /api/work-items`, and restored on mount.
+- **Progress — intended:** stored in `work_items.guide_progress` (`step`, `role`,
+  `completedSteps`) via `PATCH /api/work-items`, and restored on mount.
+- **Progress — actual (KI-26, P1):** never stored and never restored, since Release 1.
+  - `GuidedFix.js` sends `{ id, guide_progress }`. `/api/work-items` PATCH requires
+    `recFingerprint`, `pageUrl` and `guideProgress`, so it returns 400 and writes nothing.
+  - GET returns each item as `guideProgress`; `GuidedFix.js` reads `workItem.guide_progress`,
+    so even stored progress would be ignored and the drawer opens at Understand.
+  - Pinned by `work-items-progress-contract.test.mjs` (the real route and store) and
+    `guided-fix.spec.mjs` (the body the browser sends; reopen starts at Understand).
+    The fix needs approval: it changes a persisted contract.
   - Completed-step IDs that aren't in the current plan are discarded.
   - Step IDs are `deriveStepId(groupKey, title)`, so they're stable while titles are stable.
 - **`canContinue()`** blocks only Prepare until a role is selected. **Discrepancy (KI-4):**
@@ -145,6 +156,9 @@ mount for `owner`, and again when the persona changes.
 
 - **KI-4.** Four different causes share one message, and Continue stays enabled.
 - **KI-6.** Fallback actions render `action.description`, but actions store `detail`.
+
+All rows above, and the reported LCP-breakdown Fix-step screen, are reproduced in the browser
+by `__tests__/browser/guided-fix.spec.mjs` (`npm run test:browser`).
 
 **Retry** clears the per-persona fetch guard and requests again. Because bare fallbacks
 aren't cached, a deterministic cause such as a missing template gives the same result

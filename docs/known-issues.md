@@ -1,7 +1,7 @@
 # Known issues and technical debt
 
 This lists open defects, discrepancies and debt. Entries are verified against `main` at
-`7d293ce`, plus the Phase 0 branch where noted (2026-11-29), and each one says how. When
+`7d293ce`, plus the Phase 0 / Step 1 branch where noted (2026-11-29), and each one says how. When
 you fix one, remove its row and its `__tests__/known-failures.json` entry, if any, and name
 the regression test in the commit.
 
@@ -16,15 +16,17 @@ current behavior. Flip its assertion when the fix lands.
 | KI-1 | P1 | Failing Lighthouse insights outside the allow-lists score 0 and are labelled `critical`, whether or not they're remediable on their own. Affected: `lcp-breakdown`, `lcp-discovery`, `document-latency`, `cls-culprits`, `duplicated-javascript`, `legacy-javascript`, `modern-http`, `viewport`. Severity and remediation eligibility aren't separated (see ADR-019). | Lighthouse 13.6 source; char. tests `investigations/lcp-breakdown-repro`, `architecture-invariants` |
 | KI-2 | P1 | Lighthouse `list` and `checklist` details are discarded, except `forced-reflow-insight`. That loses LCP phase timings, the LCP element, the LCP discovery and document-latency checklists, and CLS culprits. `totalDetected` then counts detail blocks, not affected items. | char. test `lcp-breakdown-repro` |
 | KI-3 | P1 | 16 Lighthouse IDs become template-less per-finding recs with no actions and often no evidence. Any AI failure leaves Guided Fix with no instructions, and Retry or a rescan reproduces it. | char. tests `lcp-breakdown-repro`, `architecture-invariants`; `scripts/finding-coverage.mjs` |
-| KI-4 | P1 | Guided Fix collapses an HTTP error, a bare fallback, an unknown body and a network error into one message, and Continue to Verify stays enabled with no instructions. | `GuidedFix.js` (`canContinue`, planStatus mapping); browser coverage pending (KI-13) |
+| KI-4 | P1 | Guided Fix collapses an HTTP error, a bare fallback, an unknown body and a network error into one message, and Continue to Verify stays enabled with no instructions. | `GuidedFix.js` (`canContinue`, planStatus mapping); browser char. tests `guided-fix.spec.mjs` |
 | KI-5 | P2 | A successful AI plan for an evidence-less rec is generic but labelled "AI-personalised guidance". | repro prompt capture |
-| KI-6 | P2 | The fallback action list renders `action.description`, but actions store `detail`. | `GuidedFix.js` vs `buildBaseRecommendations` |
+| KI-6 | P2 | The fallback action list renders `action.description`, but actions store `detail`. | `GuidedFix.js` vs `buildBaseRecommendations`; browser char. test `guided-fix.spec.mjs` |
 | KI-7 | P2 | Insights that turn `informative` when good, such as `lcp-breakdown-insight`, can never verify as resolved. They become `unavailable`, which gives `unable_to_verify`. | `lighthouse.js` `auditResults`, `comparison.js` |
 | KI-9 | P2 | Metric audits (LCP, FCP, Speed Index, interactive, max-potential-fid) become standalone per-finding Action Plan tasks with Guided Fix, although they're outcomes, not fixes. | `scripts/finding-coverage.mjs` |
 | KI-10 | P3 | 25 group prefixes name audits Lighthouse 13.6 doesn't emit in Performance. These are all `lh:` accessibility prefixes plus legacy Performance audits; keep them for historical reports. `image-optimization` has one live prefix. | char. test `architecture-invariants` |
 | KI-11 | P3 | The accessibility score's fallback to `lhData.accessibility` can never fire, because PSI is never asked for the accessibility category. | `architecture-invariants` (Performance-only request) |
 | KI-16 | P2 | **New in Phase 0.** When AI fails for a group rec (timeout, 529, truncation), the static substitute is cached under the current `planFingerprint`. Later requests get it from cache even after AI recovers. So "AI personalisation unavailable" persists per user and report until the rec or prompt version changes. | char. test `guidance-truncation-regression` |
-| KI-18 | P2 | **New in Phase 0.** `/api/ask` reserves an Ask slot before generation and never releases it, so an answer where every model failed still consumes allowance. Guide-plan has no allowance. | char. test `ask-api-resilience` |
+| KI-18 | P2 | **New in Phase 0.** `/api/ask` reserves an Ask slot before generation and never releases it, so an answer where every model failed (or an empty answer) still consumes allowance. The store has no release path. Guide-plan has no allowance. Approved fix direction: D6 (Step 2 plan). | char. tests `ask-api-resilience`, `release1-runtime-auth` |
+| KI-26 | P1 | **New in Step 1.** Guided Fix progress has never persisted or restored (since Release 1, `29a6b93`). `GuidedFix.js` PATCHes `/api/work-items` with `{ id, guide_progress }`, but the route requires `recFingerprint`, `pageUrl` and `guideProgress` and returns 400 (nothing stored). On reopen, GuidedFix reads `workItem.guide_progress`, but GET returns `guideProgress`, so saved progress is never applied. | char. tests `work-items-progress-contract` (real route + store), browser `guided-fix.spec.mjs` (request body captured; reopen starts at Understand) |
+| KI-27 | P2 | **New in Step 1.** The Action plan status tally (`lib/fix-status.js` `tallyActionPlanStatuses`) looks up work items by the task's finding fingerprint, but rec-backed tasks store status under the rec fingerprint (ADR-009). Their status is tallied as Open while the card itself shows it correctly. Related: the `?rec=` deep link highlights a card only when the value equals the task's finding fingerprint; a group rec fingerprint highlights nothing (no producer of `?rec=` links exists in the app today). | char. tests `milestone1` (KI-27), browser `report-ui.spec.mjs` (`?rec=` current behaviour) |
 
 **Unconfirmed in production:** which AI failure produces the screenshot state
 (investigations §1.4). Run `npm run test:guidance-live` with the production key, or check
@@ -44,28 +46,26 @@ plans can outlive an outage.
 | ID | P | Issue | Verified by |
 |---|---|---|---|
 | KI-15 | P3 | There are two Ask scope rules. The report drawer (`buildAskDrawerContext`) forwards `findingFingerprintId` unless `_isRecLevelContext`. The Guided Fix inline Ask (`guidedFixAskFindingScope`) also refuses an ID equal to the rec fingerprint. Both are in `lib/ask-context.js`. | `chip-context-regression`, `guided-fix-rec-identity` |
-| KI-20 | P2 | **Decision needed.** `/api/vision` is owner-only since `1b3d7d8` (2026-11-04), but the Phase 1 contract (ADR-013, `docs/architecture.md`) allows signed-in viewers of public reports. | known failure `phase1-access.test.mjs` |
 
 ## Tests and tooling
 
 | ID | P | Issue |
 |---|---|---|
-| KI-25 | P2 | **New in Phase 0.** Eleven more tests copy production logic or grep source instead of importing it (KI-8 covered only the seven named in the investigation). **Inline copies:** `lib/__tests__/recommendations.test.mjs` (has its own `RECOMMENDATION_GROUPS`, `groupIssues`, `calcPriority`, `buildBaseRecommendations`), `lib/__tests__/scoring.test.mjs` (`normalizeScore` … `assignIssueFingerprintIds`), `items-persistence`, `a11y-element-evidence`, `action-plan-dedup` (`buildRecMap`, `resolveWorkItem`), `image-delivery-chip-regression` (drawer context, POST body, focus blocks). **Source greps:** `ai-summary-token-budget`, `release1-auth-regression`, `release1-runtime-auth`, `implementation-pass1` (KI-19), `lib/__tests__/milestone1` (KI-22). Planned: Phase 1 step 1 (`docs/phase1-plan.md`). |
-| KI-13 | P3 | Playwright isn't installed, so there's no browser coverage of Guided Fix states or drawer wiring. `guided-fix-rec-identity` keeps labelled structural guards until then. |
+| KI-28 | P3 | **New in Step 1.** Nine test files outside the KI-25 set still read source text: `enrichment-evidence-regression`, `finding-rec-architecture`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (labelled structural guards), `pdf-render-parity` (ADR-017 parity guard), `lib/__tests__/regressions`, `stage0`, `stage1`. Each needs triage: keep as a labelled structural guard, or convert to production/browser coverage. Not in the approved Step 1 scope. |
 | KI-14 | P3 | `npm run build` can't complete in the cloud sandbox because Google Fonts is blocked. A mocked-font build checks compilation only; DigitalOcean does the first real build. |
-| KI-19 | P3 | `implementation-pass1`: a stale source marker. The prompt order is intact; the test needs converting to a handler-level prompt assertion. |
-| KI-21 | P3 | `phase2-dependency`: the test looks up a per-finding rec for `network-dependency-tree-insight`, which `201086f` grouped into `request-chain`. Its evidence assertions should target the group rec. |
-| KI-22 | P3 | `milestone1`: a stale source grep. The impact-text chain now lives on `displayRec`, and behavior appears intact. It needs a rendered-component test. |
-| KI-23 | P3 | `stage2`: the limitations assertions target superseded copy ("audit could", "do not"). Grammar agreement still holds; updating expected copy is a product decision. |
+| KI-23 | P3 | `stage2`: the limitations assertions target copy that never existed in the repository ("audit could", "do not", lowercase area names). Production `buildCoverageSummary` wording is unchanged since `29a6b93`. Grammar agreement holds; the 4-area sentence reads "Performance and Seo and Security and Accessibility". **Owner copy review pending (D2)** — exact wording in `docs/phase1-plan.md` §D2. | known failure `lib/__tests__/stage2.test.mjs` |
 
-### Test baseline (2026-11-29, Phase 0 branch)
+### Test baseline (2026-11-29, Step 1 branch)
 
-`npm test` → **61 files · 56 pass · 5 known fail · 0 new fail** (Node 22.23.4).
+`npm test` → **62 files · 61 pass · 1 known fail · 0 new fail · 0 unexpected pass** (Node 22.23.4).
+`npm run test:browser` → **30 tests · 30 passed · 0 failed · 0 skipped** (Playwright 1.63.0, Chromium).
 
-The known failures (KI-19 to KI-23) fail identically on `main` @ `7d293ce`, with
-diagnoses in `__tests__/known-failures.json`. Resolved in Phase 0: KI-12 (no single test
-command) and KI-8 (the seven named tests copying production logic). See `docs/testing.md`
-and ADR-018. KI-25 covers the remaining copies.
+The one known failure is KI-23 (`stage2`, copy decision D2). Resolved in Step 1:
+KI-25 (the eleven copied/grepped tests now run production code; KI-19 and KI-22 were
+their symptoms), KI-20 (D1: Vision stays owner-only, ADR-013 revised), KI-21 (D3: the
+dependency test targets the `request-chain` group rec) and KI-13 (Playwright installed;
+`npm run test:browser`). Resolved in Phase 0: KI-12 and KI-8. See `docs/testing.md` and
+ADR-018.
 
 Corrections to earlier records:
 - `ai-pipeline-regression` and `guidance-generate-regression` were recorded as failing on

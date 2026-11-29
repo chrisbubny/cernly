@@ -162,6 +162,7 @@ These documents are authoritative. **Read the relevant one before modifying the 
 | Tests, the harness, known failures, live checks | [docs/testing.md](docs/testing.md) |
 | Before claiming a test, build or feature is broken or fixed | [docs/known-issues.md](docs/known-issues.md) |
 | Planned work (approved direction, not yet implemented) | [docs/phase1-plan.md](docs/phase1-plan.md) |
+| AI reliability, error sanitization, Ask allowance (Step 2 plan) | [docs/step2-ai-reliability-plan.md](docs/step2-ai-reliability-plan.md) |
 
 Investigations live in `docs/investigations/` (dated, not maintained after the fact).
 
@@ -177,7 +178,7 @@ Breaking one needs explicit approval and a decision record. "Enforced by" lists 
 | 4 | **Evidence, not invention** — measured values flow verbatim; guidance never asserts unmeasured values; missing evidence is stated | `lib/guidance.js` (`validatePlan`), `lib/static-guidance.js`, `app/api/ask/route.js` | `static-guidance-evidence`, `phase2-evidence-ask`, `chip-context-regression` · gap: KI-2, KI-5 |
 | 5 | **Honest failure states** — no generic guidance presented as personalised, no failure behind a success label, no workflow implying instructions that were not given | `GuidedFix.js`, `/api/guide-plan`, `/api/ask` | `guidance-truncation-regression`, `ask-api-resilience` · **not yet enforced:** KI-3, KI-4, KI-16, KI-17 (Phase 1) |
 | 6 | **Verification needs positive evidence** — only an explicit passing check in a completed analyzer counts as resolved | `lib/comparison.js`, `lib/verification.js` | `phase1-verification`, `verify-derive-status` · gap: KI-7 |
-| 7 | **One rendering path / production-code tests** — fixtures and tests exercise production modules | `scripts/run-tests.mjs`, `ReportPDF.js` | `pdf-render-parity`; ADR-018 · remaining copies: KI-25 |
+| 7 | **One rendering path / production-code tests** — fixtures and tests exercise production modules | `scripts/run-tests.mjs`, `ReportPDF.js` | `pdf-render-parity`; ADR-018; `npm run test:browser` · remaining source reads: KI-28 |
 | 8 | **Lighthouse input is Performance-only** (PSI default category) | `lib/analyzers/lighthouse.js` | `architecture-invariants` |
 
 ## 6. Design System
@@ -247,7 +248,7 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 
 1. Run `npm run lint` and `npm run build`.
 2. Run `npm test` (or `npm test -- <filter>` while iterating; the full run before completion) and report its summary line.
-3. Run relevant browser-level tests when available (§8; Playwright not yet installed).
+3. Run `npm run test:browser` (required; §8) and report its summary line. `npm run test:all` runs both.
 4. Verify affected API contracts.
 5. Verify the user journey in a running application when environment permits.
 6. Confirm deployment status if access exists.
@@ -264,10 +265,12 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 - Unit framework: Node built-in `node:test` / `assert/strict`. No Jest or Mocha.
 - **Tests import production code**; mock only I/O (Clerk, `pg` via `__tests__/helpers/pg-mock.mjs`, `fetch`). Logic inside JSX components is extracted verbatim into plain modules and tested there. Source-text checks are labelled structural guards only (ADR-018).
 - **Never weaken a test to make it pass.** Register superseded assertions with a diagnosis; fix fixtures only when they contradict an external contract.
-- Mocked passes do not establish live AI behavior (`npm run test:guidance-live`) or production state. Browser tests (Playwright) are not yet installed — KI-13.
+- Mocked passes do not establish live AI behavior (`npm run test:guidance-live`) or production state.
+- **Browser tests:** `npm run test:browser` (Playwright, `__tests__/browser/`) renders the production `ReportClient`/`GuidedFix` with `/api/*` answered from fixtures. It is required: it fails if the browser is unavailable or any test is skipped. `npm test` does not run it and says so in its summary. It does not cover server routes, auth, the DB or live AI.
 - Do not claim tests passed unless they were executed; report the harness summary line.
 
-**Critical flows still needing browser coverage:** Ask chip → `findingFingerprintId` and evidence-specific answer; Ask report context; Guided Fix initialization per persona; Guided Fix progress persistence across reload; Guided Fix availability states and Verify gating; scan → report; auth gate and free-plan scan limit.
+**Browser-covered (fixtures, not production):** Action Plan chip → rec-level Ask context (`recFingerprint`, no `findingFingerprintId` — ADR-008; finding-level scope applies to the Guided Fix inline Ask opened from a Findings row); Guided Fix initialization per persona; availability states and the Verify gating defect (KI-4); progress persistence (fails — KI-26); verification banner; Ask drawer.
+**Still needing coverage:** an evidence-specific Ask answer from the live model; scan → report end to end; auth gate and free-plan scan limit in a running server.
 
 ---
 

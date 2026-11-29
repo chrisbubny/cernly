@@ -11,6 +11,9 @@ is broken or fixed. The decision behind it is ADR-018.
 | `npm test -- guidance ask` | Only files whose path contains a filter |
 | `npm test -- --json` | Machine-readable results |
 | `npm test -- --with-db` | Also runs `ask-quota-integration.mjs` (real PostgreSQL; **never** point it at production) |
+| `npm run test:browser` | **Required.** Playwright suite in `__tests__/browser/` against the bundled production `ReportClient`. Fails if the browser is unavailable, if any test fails, or if any test is skipped (each skipped test is listed by name). See [Browser tests](#browser-tests) |
+| `npm run test:browser -- guided-fix` | Only matching spec files/titles. `-- --allow-skipped` reports skips without failing (local iteration only) |
+| `npm run test:all` | `npm test && npm run test:browser` — the full required run before completion |
 | `npm run test:pdf` / `test:phase1` / `test:phase2` | Older focused suites, still valid; `npm test` includes all their files |
 | `npm run test:guidance-live` | **Live** guidance check with a real `ANTHROPIC_API_KEY` (not CI, small cost). Prints only outcome, reason code, model, tokens and duration |
 | `node --import ./lib/__tests__/alias-loader.mjs scripts/finding-coverage.mjs [--md]` | Read-only report of how every finding ID is grouped, templated and routed today |
@@ -32,8 +35,12 @@ is broken or fixed. The decision behind it is ADR-018.
 | `NEW FAIL` | Any other failure, including an unregistered test in a registered file. Fails the run |
 | `UNEXPECTED PASS` | A registered test now passes. Fails the run until its registry entry and `known-issues.md` row are removed |
 
-**Baseline (2026-11-29):** 61 files · 56 pass · 5 known fail (KI-19 to KI-23) · 0 new fail ·
-Node 22.23.4.
+`npm test` does not run browser tests. Its summary ends with a `NOT RUN here: N browser spec
+files` line on every run, so a node-only pass is never mistaken for full coverage.
+
+**Baseline (2026-11-29, Step 1 branch):**
+- `npm test`: 62 files · 61 pass · 1 known fail (KI-23) · 0 new fail · 0 unexpected pass · Node 22.23.4
+- `npm run test:browser`: 30 tests · 30 passed · 0 failed · 0 skipped · Playwright 1.63.0 / Chromium
 
 ## Rules for tests
 
@@ -43,8 +50,9 @@ Node 22.23.4.
    - `fetch`: assign `global.fetch`
    - Whole modules at a boundary: `mock.module(new URL('../lib/store.js', import.meta.url).href, …)`
 2. **Logic inside JSX components:** extract it verbatim into a plain module the component
-   imports (`lib/rec-map.js`, `lib/ask-context.js`, `app/api/report/[slug]/pdf/evidence.js`),
-   then test the module. Components can be server-rendered with `react-dom/server` through
+   imports (`lib/rec-map.js`, `lib/ask-context.js`, `lib/guided-fix-context.js`,
+   `lib/fix-status.js`, `app/api/report/[slug]/pdf/evidence.js`), then test the module.
+   Rendered behaviour (what a user sees or clicks) goes in a browser test instead. Components can be server-rendered with `react-dom/server` through
    `@swc/register` (see `guided-fix-rec-identity.mjs`).
 3. **Source-text checks are structural guards only**, e.g. "this removed workaround stays
    removed". Label them as such; never count them as behavior coverage.
@@ -65,22 +73,62 @@ Node 22.23.4.
 |---|---|
 | `npm test` | Production module and handler behavior, with I/O mocked |
 | `test:guidance-live` (and the planned live Ask check) | Real Anthropic connectivity and the model's current behavior |
-| Browser tests (Playwright — **not installed**, KI-13) | UI states, drawer wiring, full journeys |
+| `npm run test:browser` (Playwright) | Production `ReportClient`/`GuidedFix` rendering, UI states and drawer wiring, with every `/api/*` answered from fixtures. Not: server routes, auth, DB, live AI |
 | Manual production check | The feature works at cernly.ai with real data |
 
 A mocked pass doesn't establish live AI behavior or production state.
+
+## Browser tests
+
+**What runs.** `__tests__/browser/harness/build.mjs` bundles the production
+`app/report/[slug]/ReportClient.js` (and everything it imports, including `GuidedFix.js`)
+with esbuild. Only framework boundaries are stubbed: `next/link`, `next/navigation`
+(slug and query come from `window.__HARNESS__`) and `@clerk/nextjs`. The page is served on
+a fake origin, `http://cernly.test`.
+
+**Fixtures come from production code.** `harness/make-fixtures.mjs` feeds a Lighthouse
+13.6-shaped PSI response through `runLighthouse` → `assignIssueFingerprintIds` →
+`buildBaseRecommendations`. The result is the LCP-breakdown case from the 2026-11-29
+investigation: `lh:lcp-breakdown-insight` as a template-less per-finding rec.
+
+**Network.** `support.mjs` `openReport(page, opts)` answers every `/api/*` request
+(`report`, `work-items`, `work-items/verify`, `guide-plan`, `ask`, `scan-history`,
+`site-preferences`, `capture-desktop`) and records request bodies in `calls`. Any other
+`/api/*` path gets a 501 and is listed in `unhandled`. Requests to any other host are
+aborted, so no test reaches the internet.
+
+**Setup.** `global-setup.mjs` builds the bundle and the fixtures before every run.
+`PLAYWRIGHT_BROWSERS_PATH` is honoured; in the cloud workspace the preinstalled Chromium in
+`/opt/pw-browsers` is used automatically. Locally: `npx playwright install chromium`.
+Artifacts (bundle, fixtures, traces, screenshots) go to `__tests__/browser/.dist/`
+(git-ignored).
+
+**Required, never silently skipped.** `scripts/run-browser-tests.mjs` exits 1 and prints
+`BROWSER TESTS NOT RUN — <reason>` when `@playwright/test` or Chromium is missing. It lists
+every skipped test as `SKIPPED <title>` and fails on any skip unless `--allow-skipped` is
+passed. It also fails when zero tests are collected.
+
+| Spec | Covers |
+|---|---|
+| `smoke.spec.mjs` | The fixture report renders with no page errors and no unhandled API call |
+| `guided-fix.spec.mjs` | Reproduction of the reported LCP-breakdown Fix-step state via Findings and via Action plan; KI-4 (Continue enabled; HTTP 500, network error and unrecognised body show the same message); AI vs static labels; Retry; KI-6; persona initialization (owner, CMS admin, developer); KI-26 progress PATCH body and no restore; Action plan chip rec-level Ask scope (ADR-008); inline Ask finding scope |
+| `report-ui.spec.mjs` | Verification result banner (`?verify=` request body, partially resolved / still detected, Fix remaining → Action plan, suppressed on Progress); Ask drawer expand/collapse width and labels; `?rec=` deep link; Overview next-best-step impact text (why_it_matters → what_we_found → explanation; assessment-linked rec, KI-22 path; never `actions[0].detail`) |
+
+**Writing a browser test.** Use `openReport` and assert on what a user sees or sends.
+Characterization tests follow rule 5. Don't assert on inline style values except where the
+style *is* the state (the tab bar marks the active tab only by `font-weight: 800`).
 
 ## Test index by subsystem
 
 | Subsystem | Files (production-exercising unless noted) |
 |---|---|
 | Invariants | `architecture-invariants.test.mjs` |
-| Scan / analyzers | `phase1-scan-route`, `phase1-coverage`, `insight-evidence-extraction`, `capture-desktop`, `lib/__tests__/stage0–5`, `regressions` · copies: `a11y-element-evidence`, `lib/__tests__/scoring` (KI-25) |
-| Findings / recommendations / Action Plan | `finding-rec-architecture`, `group-key-regression`, `fixcard-rec-matching`, `action-plan-category-pills`, `enrichment-evidence-regression` · copies: `action-plan-dedup`, `lib/__tests__/recommendations`, `items-persistence` (KI-25) |
-| Guided Fix / guidance | `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `investigations/lcp-breakdown-repro` (characterization) |
-| Ask | `ask-api-resilience`, `chip-context-regression`, `phase2-evidence-ask` · copies/greps: `image-delivery-chip-regression`, `implementation-pass1` (KI-25) |
-| Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store` · greps: `release1-auth-regression`, `release1-runtime-auth` (KI-25) |
-| Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection` · grep: `ai-summary-token-budget` (KI-25) |
+| Scan / analyzers | `phase1-scan-route`, `phase1-coverage`, `insight-evidence-extraction`, `capture-desktop`, `a11y-element-evidence`, `lib/__tests__/scoring`, `lib/__tests__/stage0–5`, `regressions` (source reads: KI-28), `implementation-pass1` (Lighthouse failure logging) |
+| Findings / recommendations / Action Plan | `finding-rec-architecture`, `group-key-regression`, `fixcard-rec-matching`, `action-plan-category-pills`, `enrichment-evidence-regression`, `action-plan-dedup`, `lib/__tests__/recommendations`, `items-persistence`, `lib/__tests__/milestone1` (incl. KI-27) · browser: `report-ui` |
+| Guided Fix / guidance | `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `work-items-progress-contract` (KI-26), `investigations/lcp-breakdown-repro` (characterization) · browser: `guided-fix` |
+| Ask | `ask-api-resilience`, `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (quota, KI-18) · browser: `guided-fix`, `report-ui` (drawer) |
+| Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits) · browser: `report-ui` (verification banner) |
+| Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection`, `ai-summary-token-budget` |
 | PDF | `pdf-phase1`, `pdf-phase3-fixes`, `pdf-render-parity`, `pdf-route-evidence` |
-| Tooling | `diagnose-guidance-script.test.mjs` |
+| Tooling | `diagnose-guidance-script.test.mjs` · browser harness: `__tests__/browser/` (`npm run test:browser`) |
 | Real DB (opt-in) | `ask-quota-integration` |

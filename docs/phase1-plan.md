@@ -1,50 +1,113 @@
 # Phase 1 implementation plan
 
-Status: **proposal for owner review. Nothing here is implemented.** Written 2026-11-29
-after the Phase 0 baseline. Implements ADR-019 to ADR-022 under the review adjustments of
-2026-11-29.
+Status: **Step 1 implemented on branch `docs/architecture-guidance-investigation`, awaiting
+review (not merged, not deployed). Step 2 is a plan awaiting approval
+([step2-ai-reliability-plan.md](step2-ai-reliability-plan.md)). Later steps are approved in
+principle only.** Revised 2026-11-29 after the owner's review of Phase 0, which moved
+browser testing and AI reliability forward.
 
 Ground rules for every step:
 - **One branch and PR per step.** No merge or deploy without review.
-- **Before:** read the subsystem doc and run `npm test`.
+- **Before:** read the subsystem doc and run `npm test` and `npm run test:browser`.
 - **After:** update the docs, add production-code tests (ADR-018), flip any characterization
   tests the step fixes, and remove the fixed rows from `docs/known-issues.md` and
   `__tests__/known-failures.json`.
-- Changes to the scanner, verification rules, auth, billing/allowance or the schema are
-  marked **⚠ approval** and wait for explicit sign-off.
+- Changes to the scanner, report reads, recommendation identities, verification rules,
+  auth, billing/allowance or the schema are marked **⚠ approval** and wait for explicit
+  sign-off. Approval in principle of the direction is not approval of these changes.
 
-## Decisions needed before or during Phase 1
+## Owner requirements (2026-11-29)
 
-| # | Decision | Context |
+1. Attached diagnostic evidence must not automatically inflate recommendation severity.
+2. Don't compare estimated bytes, milliseconds and request-chain latency as equivalent
+   savings. Avoid double-counting overlapping opportunities.
+3. LCP resource priority guidance must fit the actual LCP element type.
+4. Measured evidence in a prompt doesn't by itself make guidance personalized; the
+   guidance must meaningfully reflect it.
+5. Preserve historical measurements, scores, identities, saved guidance, work-item
+   progress and conversation context.
+6. Never interpret missing historical evidence as a passed check.
+7. Keep all report consumers consistent through shared production logic.
+
+The finding catalog is approved in principle, subject to review of the complete
+classification table before it is wired into production.
+
+## Decisions
+
+| # | Decision | Outcome |
 |---|---|---|
-| D1 | Vision for signed-in viewers of public reports: allow (ADR-013) or owner-only (`1b3d7d8`)? | KI-20. Whichever you choose, the other side is updated |
-| D2 | Accept the current coverage-limitations wording as the expected copy? | KI-23. Updates two `stage2` assertions |
-| D3 | Point `phase2-dependency` #6 at the `request-chain` group rec? | KI-21. Same evidence assertions, new rec identity |
-| D4 | Adopt Playwright as a dev dependency for browser tests? | KI-13. Needed for honest UI acceptance in step 4 |
-| D5 | Where does LCP resource discovery (preload, `fetchpriority`, don't lazy-load the LCP image) live? | Step 3, options below. No existing group covers it |
-| D6 | Release or keep the Ask allowance when every model fails? | KI-18 ⚠ billing/allowance |
-| D7 | Results of the live guidance check (`npm run test:guidance-live`) from your separate investigation | Decides the priority of KI-16 and the retry design in step 4 |
+| D1 | Vision for signed-in viewers of public reports | **Owner-only retained.** ADR-013 revised; `phase1-access` asserts the 403 (Step 1) |
+| D2 | Coverage-limitations copy | **Pending owner copy review.** Exact wording below; `stage2` assertions unchanged (KI-23) |
+| D3 | `phase2-dependency` target | **Approved.** Asserts the `request-chain` group rec; evidence assertions kept (Step 1) |
+| D4 | Playwright | **Approved.** `@playwright/test` 1.63.0 dev dependency; `npm run test:browser` (Step 1) |
+| D5 | LCP resource discovery | **Approved in principle:** narrow `lcp-resource-priority` group, guidance dependent on the actual LCP element and the failed checklist items |
+| D6 | Ask allowance on failure | **Approved:** release when no usable response is delivered; atomic, idempotent, safe under concurrency and retries. Plan: Step 2 §3 |
+| D7 | Live guidance diagnostics | **Pending** (owner investigating). Tunes Step 2 §1.4 |
+| D8 | `/api/ask` failure status code | New, Step 2 §2.1 |
+| D9 | Retry legacy cached static plans once | New, Step 2 §1.3 |
 
-## Step 1 — Test conversion wave 2 (non-behavioral)
+## Step 1 — Testing foundation · implemented, awaiting review
 
-**Scope.** Convert the KI-25 files to production code, and resolve the test-only known
-failures once D2/D3 are answered:
-- **Copies:** `lib/__tests__/recommendations`, `lib/__tests__/scoring`, `items-persistence`,
-  `a11y-element-evidence`, `action-plan-dedup`, `image-delivery-chip-regression`.
-- **Source greps:** `ai-summary-token-budget`, `release1-auth-regression`,
-  `release1-runtime-auth`, `implementation-pass1` (KI-19), `milestone1` (KI-22).
+**Done:**
+- The eleven KI-25 files run production code. Two JSX-embedded pieces of logic were
+  extracted verbatim, as in Phase 0: `lib/guided-fix-context.js` (from `GuidedFix.js`) and
+  `lib/fix-status.js` plus `resolveTaskWorkItem` / `workItemKey` in `lib/rec-map.js` (from
+  `ReportClient.js`). No behaviour change; the browser suite renders the result.
+- UI behaviour that was grepped from component source (verification banner, Ask drawer
+  expand, `?rec=` deep link, next-best-step impact text) is now asserted in the browser.
+- D1 and D3 test corrections. KI-19, KI-20, KI-21, KI-22, KI-25 and KI-13 resolved.
+- Playwright harness bundling the production `ReportClient`; `npm run test:browser`
+  (required; fails when not run or when anything is skipped); `npm test` reports that
+  browser tests are not part of it; `npm run test:all` runs both.
+- The reported Guided Fix failure is reproduced in the browser through both entry paths,
+  with every availability state, persona initialization, Retry, KI-4 and KI-6.
 
-**Method.** Same as Phase 0. Extract any remaining JSX-embedded logic verbatim, e.g.
-`resolveWorkItem` into a plain module. Prompt-order checks capture the real prompt sent by
-the handler.
+**Found while converting** (characterized, not fixed — fixes need approval):
+- **KI-26 (P1):** Guided Fix progress has never persisted or restored.
+- **KI-27 (P2):** the Action plan status tally misses rec-keyed work items.
+- **KI-28 (P3):** nine further files still read source text (outside the approved eleven).
+- One converted assertion changed meaning and is flagged for review: in
+  `lib/__tests__/recommendations.test.mjs`, "returns empty array when no issues match any
+  group" encoded pre-ADR-012 behaviour (the copy had no per-finding recs). It is now three
+  tests: no *group* rec is emitted; an unmatched warning becomes exactly one per-finding
+  rec (ADR-012); an unmatched info finding yields nothing.
+- The old `release1-runtime-auth` copy of the PDF decision returned 402 for an owner
+  without Pro or a session. Production returns 403 `{ purchaseRequired: true }`; the
+  route-level test asserts production.
 
-**Acceptance:**
-- No test file defines a copy of a production function.
-- The remaining source checks are labelled structural guards.
-- `npm test` reports 0 new failures, and known failures limited to entries still awaiting
-  decisions.
+**Baseline:** `npm test` 62 files · 61 pass · 1 known fail (KI-23) · 0 new fail ·
+0 unexpected pass. `npm run test:browser` 30 tests · 30 passed · 0 skipped.
 
-## Step 2 — Finding catalog (ADR-019) · ⚠ approval for wiring
+### D2 — coverage-limitations wording for review
+
+Production (`buildCoverageSummary`, `lib/analyzers/ai.js`), unchanged in all seven
+versions of the file since `29a6b93`:
+
+| Failed audits | Current text |
+|---|---|
+| 1 (accessibility) | "Accessibility data was unavailable for this scan — treat any conclusions about that area with caution." |
+| 2 (security, accessibility) | "Security and Accessibility data were unavailable for this scan — treat any conclusions about those areas with caution." |
+| 4 (all) | "Performance and Seo and Security and Accessibility data were unavailable for this scan — treat any conclusions about those areas with caution." |
+
+The `stage2` assertions were added in the same commit and expect wording that never
+existed in the repository: lowercase area names (`security`, `accessibility`), the phrase
+"do not", and singular "audit could" (not "audits could"). Grammar agreement
+(was/were, that area/those areas) holds today. Two possible copy defects in the current
+text: "Seo" (not "SEO") and the repeated "and" in lists of three or more.
+
+## Step 2 — AI reliability and privacy · plan awaiting approval
+
+KI-16, KI-17, KI-18 (D6) and KI-24: see
+[step2-ai-reliability-plan.md](step2-ai-reliability-plan.md). Three PRs: errors and
+logging → transient-failure cooldown → allowance release ⚠.
+
+## Subsequent steps — each a separate reviewed change
+
+Order per the owner: catalog definition → evidence extraction → recommendation
+integration → Guided Fix behaviour → verification → historical normalization. The
+sections below are the Phase 0 plan for these; numbering is kept for reference.
+
+## Old step 2 — Finding catalog (ADR-019) · ⚠ approval for wiring
 
 ### 2a. Catalog data and tests (non-behavioral)
 
@@ -127,7 +190,7 @@ as a table for your sign-off before 2b. Proposed classification for the KI-3 IDs
 - **Old reports:** historical reports render the same Action Plan unless step 5 says
   otherwise.
 
-## Step 3 — LCP evidence and mapping (ADR-020) · ⚠ approval (scanner)
+## Old step 3 — LCP evidence and mapping (ADR-020) · ⚠ approval (scanner)
 
 ### 3a. Extraction (approved in principle)
 
@@ -195,7 +258,7 @@ static plan branches on the failed checklist items, never on assumptions.
 - **No duplicates:** none across the fixture reports.
 - **Ordering:** follows measured savings.
 
-## Step 4 — Guidance availability and workflow (ADR-021) · ⚠ approval for allowance (D6)
+## Old step 4 — Guidance availability and workflow (ADR-021)
 
 ### API (`/api/guide-plan`)
 
@@ -238,21 +301,16 @@ personalization: 'site-evidence' | 'standard',
 
 ### Ask allowance and safety
 
-- **KI-18 ⚠ (D6).** Release the reserved slot when all models fail, via
-  `releaseAskSlot(userId, month)` in `lib/store.js`, with the same atomic pattern as
-  `reserveAskSlot`. Guide-plan has no allowance, so nothing changes there.
-- **KI-17.** `_debug` keeps `{ reqId, stage, status, errorType }` only. Detail goes to
-  server logs.
-- **KI-24.** Remove AI-output snippets from logs and keep lengths and stop reasons only.
+Moved to Step 2 (KI-16, KI-17, KI-18, KI-24).
 
 **Acceptance:**
 - **Handler tests:** every `guidanceStatus` × reason class.
-- **Characterization flips:** the KI-16, KI-17 and KI-18 tests flip.
+- **Characterization flips:** KI-4, KI-5 and KI-6 (KI-16/17/18 flip in Step 2).
 - **Browser tests (D4):** each UI state, Continue gating, and the entry points per
   eligibility.
 - **Live check:** `test:guidance-live` reports the expected `guidanceStatus` values.
 
-## Step 5 — Historical report compatibility (ADR-022) · ⚠ approval (report reads)
+## Old step 5 — Historical report compatibility (ADR-022) · ⚠ approval (report reads)
 
 **Shared read-time normalizer.** `lib/report-normalize.js`, a pure function
 `(report, recommendations, catalog) → view`, used by every consumer:
@@ -290,21 +348,18 @@ Ask.
   Action Plan stay identical.
 - **No writes:** no write paths change.
 
-## Step 6 — Browser coverage (after D4)
+## Old step 6 — Browser coverage · foundation done in Step 1
 
-Playwright with mocked API routes covers:
-- Guided Fix states, gating, entry points and resume
-- the Ask chip → `findingFingerprintId`
-- PDF download
-
-These run in `npm test` only when browsers are available; CI wiring is to be decided.
-The `guided-fix-rec-identity` structural guards are replaced by real interaction tests.
+The harness and the Guided Fix, Ask drawer and verification-banner coverage landed in
+Step 1. Each later step adds browser tests for the UI it changes. Still open: PDF download,
+and replacing the `guided-fix-rec-identity` structural guards (KI-28).
 
 ## Sequencing
 
-1 → 2a → (D5) → 3a → 2b + 3b → 4 → 5 → 6. Each is a separate PR.
+Step 1 (testing foundation) → Step 2 (AI reliability and privacy: 2.1 → 2.2 → 2.3 ⚠) →
+catalog definition (old 2a, then the classification table for review) → evidence
+extraction (old 3a) → recommendation integration (old 2b + 3b ⚠) → Guided Fix behaviour
+(old 4) → verification → historical normalization (old 5 ⚠). Each is a separate PR.
 
-Steps 2a, 3a and the UI copy in 4 can be reviewed in parallel. 2b, 3b, 4 (allowance) and 5
-each wait for their ⚠ approval. Production verification after each deploy follows CLAUDE.md
-§10: implemented, tested, committed and deployed are reported separately from verified in
-production.
+Production verification after each deploy follows CLAUDE.md §10: implemented, tested,
+committed and deployed are reported separately from verified in production.

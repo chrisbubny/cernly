@@ -55,7 +55,8 @@ Status: **Active** (in force) · **Accepted** (approved, not yet implemented) ·
   doesn't substitute sibling findings.
 - **Prevents:** a CSS finding showing a video file as "affected".
 - **Modules:** `app/report/[slug]/GuidedFix.js` (`AffectedElements` filtering).
-- **Enforced by:** `guided-fix-evidence-regression.mjs`. Browser coverage pending (KI-13).
+- **Enforced by:** `guided-fix-evidence-regression.mjs`. Browser: the harness exists
+  (`npm run test:browser`); an affected-elements spec is not written yet.
 
 ### ADR-005 — Per-finding recs resolve static plans through their parent group · Active
 `b8ae005`, `201086f`.
@@ -99,8 +100,10 @@ Status: **Active** (in force) · **Accepted** (approved, not yet implemented) ·
 `68e1cef` 2026-11-14.
 - **Decision:** status writes use the rec fingerprint. Legacy finding-keyed items are read
   conservatively and never deleted.
-- **Modules:** `app/api/work-items`, `ReportClient.js`, `lib/store.js`.
-- **Enforced by:** `action-plan-dedup.mjs` (**partly a copy**, KI-25).
+- **Modules:** `app/api/work-items`, `ReportClient.js`, `lib/rec-map.js` (`workItemKey`,
+  `resolveTaskWorkItem`), `lib/store.js`.
+- **Enforced by:** `action-plan-dedup.mjs`. Not honoured by the Action plan tally (KI-27) or
+  by Guided Fix progress writes (KI-26).
 
 ### ADR-010 — Lighthouse insight severity · Revised 2026-11-29
 `4dd4a54` 2026-11-05.
@@ -134,13 +137,19 @@ Status: **Active** (in force) · **Accepted** (approved, not yet implemented) ·
 - **Enforced by:** `finding-rec-architecture.mjs`, `group-key-regression.mjs` (store round
   trip with `pg` mocked).
 
-### ADR-013 — One access policy for AI endpoints · Active (conflict open)
-`7727357` 2026-11-02.
+### ADR-013 — One access policy for AI endpoints · Revised 2026-11-29
+`7727357` 2026-11-02; revised by owner decision D1, 2026-11-29.
 - **Decision:** Ask, Guided Fix and Vision authorize through `lib/report-access.js` before any
   recommendation read, cache read, AI call or write.
-- **Open conflict (KI-20):** `1b3d7d8` made Vision owner-only, against this ADR and its test.
-- **Modules:** `lib/report-access.js` and the three routes.
-- **Enforced by:** `phase1-access.test.mjs` (one registered known failure, KI-20).
+  - Ask and Guided Fix: the report owner, or a signed-in viewer of a public report.
+  - **Vision: the report owner only.** Viewing a public report does not grant access to
+    additional AI-powered analysis. A signed-in non-owner is denied (403) before any AI call
+    or annotation write; stored annotations still appear on the public report GET.
+- **Why revised:** `1b3d7d8` (2026-11-04) made Vision owner-only deliberately; the original
+  ADR and its test still allowed public viewers (KI-20). The owner retained owner-only (D1).
+- **Modules:** `lib/report-access.js`, `app/api/ask`, `app/api/guide-plan`, `app/api/vision`.
+- **Enforced by:** `phase1-access.test.mjs` ("Vision: signed-in public-report viewer is denied
+  before AI or writes (owner-only)").
 
 ### ADR-014 — Observed platform evidence is separate from AI site purpose · Active
 `7988806`.
@@ -155,8 +164,7 @@ Status: **Active** (in force) · **Accepted** (approved, not yet implemented) ·
 ### ADR-016 — Measured dependency evidence end to end · Active
 `213a0b9`.
 - **Modules:** `lib/lighthouse-evidence.js`, `lib/recommendations.js`, `app/api/ask/route.js`.
-- **Enforced by:** `phase2-dependency*.test.mjs`, `phase2-evidence-ask.test.mjs` (one known
-  failure, KI-21).
+- **Enforced by:** `phase2-dependency*.test.mjs`, `phase2-evidence-ask.test.mjs`.
 
 ### ADR-017 — The PDF renders through production components · Active
 `5dfc4dc` 2026-11-28.
@@ -164,12 +172,13 @@ Status: **Active** (in force) · **Accepted** (approved, not yet implemented) ·
 - **Enforced by:** `npm run test:pdf` (`pdf-render-parity.mjs`, `pdf-route-evidence.test.mjs`).
 
 ### ADR-018 — Tests exercise production code; one harness; registered known failures · Active
-Phase 0, 2026-11-29.
+Phase 0, 2026-11-29; extended in Step 1 (browser tests).
 - **Decision:**
   - Regression tests import production modules. Only I/O is mocked: Clerk, `pg`, `fetch`,
     module boundaries via `node:test` module mocks.
   - When logic lives inside a JSX component, extract it verbatim into a plain module the
-    component imports, e.g. `lib/rec-map.js` and `lib/ask-context.js`.
+    component imports, e.g. `lib/rec-map.js`, `lib/ask-context.js`, `lib/guided-fix-context.js`
+    and `lib/fix-status.js`.
   - Source-text checks are allowed only as clearly labelled structural guards (removed
     workarounds stay removed), never as behavior coverage.
   - `npm test` (`scripts/run-tests.mjs`) runs every file with a fixed environment and compares
@@ -179,8 +188,19 @@ Phase 0, 2026-11-29.
     corrected; assertions encoding a superseded product decision are registered with a
     diagnosis for owner review.
 - **Why:** seven Guided Fix/Ask tests and the PDF fixture passed while production regressed.
-- **Modules:** `scripts/run-tests.mjs`, `__tests__/helpers/pg-mock.mjs`.
-- **Enforced by:** the harness itself (registry self-check verified on 2026-11-29).
+  - **Rendered UI behaviour is tested in a browser** (Step 1, 2026-11-29). The Playwright
+    suite (`__tests__/browser/`) bundles the production `ReportClient` and `GuidedFix`,
+    stubs only `next/*` and Clerk, and answers `/api/*` from fixtures built by production
+    code. `npm run test:browser` is required: it fails when the browser is unavailable or
+    any test is skipped, and `npm test` states on every run that browser tests were not
+    part of it. Source greps of components are replaced by browser assertions, not kept.
+- **Why:** seven Guided Fix/Ask tests and the PDF fixture passed while production regressed.
+  Step 1 found eleven more copies or greps (KI-25); converting them exposed KI-26 (Guided
+  Fix progress never persisted) and KI-27, which the copies had hidden.
+- **Modules:** `scripts/run-tests.mjs`, `scripts/run-browser-tests.mjs`,
+  `__tests__/helpers/pg-mock.mjs`, `__tests__/browser/harness/`, `playwright.config.mjs`.
+- **Enforced by:** the harnesses themselves (registry self-check and the browser skip/not-run
+  failure modes verified on 2026-11-29).
 
 ### ADR-019 — Finding catalog: severity separate from remediation eligibility · Accepted (Phase 1)
 Owner review 2026-11-29.
@@ -193,7 +213,7 @@ Owner review 2026-11-29.
     threshold-based, or manual.
   - The catalog must cover every finding the analyzers currently emit, not only the
     Lighthouse IDs in KI-3.
-- **Plan:** `docs/phase1-plan.md` step 2.
+- **Plan:** `docs/phase1-plan.md` old step 2.
 - **Enforced by (planned):** a catalog exhaustiveness test against
   `__tests__/fixtures/lighthouse-13.6-performance-audits.json` and `analyzerChecks()`.
 
@@ -205,7 +225,7 @@ Owner review 2026-11-29.
     request-chain, image-optimization, render-blocking, resource-efficiency).
   - Don't assume the longest phase is the biggest opportunity. Use measurements and
     supporting evidence.
-- **Plan:** `docs/phase1-plan.md` step 3.
+- **Plan:** `docs/phase1-plan.md` old step 3.
 
 ### ADR-021 — Explicit guidance availability; no Verify without instructions · Accepted (Phase 1)
 Owner review 2026-11-29.
@@ -218,7 +238,7 @@ Owner review 2026-11-29.
     entry points stay.
   - Allowance consumption on failed generation is reviewed (KI-18).
   - Verification outcomes are honest when automated verification isn't possible.
-- **Plan:** `docs/phase1-plan.md` step 4.
+- **Plan:** `docs/phase1-plan.md` old step 4.
 
 ### ADR-022 — Historical reports: read-time classification without destructive change · Accepted (Phase 1)
 Owner review 2026-11-29.
@@ -231,7 +251,7 @@ Owner review 2026-11-29.
 
   No backfill, identity migration or destructive change without explicit approval. Report,
   Action Plan, Guided Fix, Ask and PDF must stay consistent.
-- **Plan:** `docs/phase1-plan.md` step 5.
+- **Plan:** `docs/phase1-plan.md` old step 5.
 
 ---
 
