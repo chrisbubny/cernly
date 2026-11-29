@@ -1,247 +1,112 @@
 /**
  * Regression test — "Improve image delivery" chip click with two affected elements
  *
- * Reproduces the exact scenario reported:
- *   - Report: chrisbubny.me
+ * Reproduces the reported scenario:
  *   - Finding: lh:uses-webp-images (Lighthouse "Improve image delivery")
  *   - Two affected elements: post-grid image, cb-logo.png
  *   - Chip clicked: "Why is this happening?"
  *
- * Before the fix:
- *   - reportId was the UUID slug string "abc-123-..."
- *   - getReport(slug) ran `WHERE id = $1` (integer PK), threw
- *     "invalid input syntax for type integer"
- *   - Outer catch swallowed the error silently
- *   - AI received empty reportContext, replied "I don't have the audit findings"
+ * Before the fix: reportId was the UUID slug, getReport(slug) ran `WHERE id = $1`
+ * on the integer PK and threw; the error was swallowed and the AI received no
+ * report context ("I don't have the audit findings").
+ * After the fix: the slug is resolved with getReportBySlug and the AI receives the
+ * full finding context, including both affected elements.
  *
- * After the fix:
- *   - getReportBySlug(slug) runs `WHERE slug = $1`, succeeds
- *   - AI receives the full finding context including both affected elements
- *
- * This test verifies:
- *   1. fingerprintId is correctly generated for lh:uses-webp-images
- *   2. drawerContext carries _findingFingerprintId from a chip click
- *   3. POST body includes findingFingerprintId
- *   4. API auto-resolves rec from finding_fingerprints
- *   5. focusRecBlock includes BOTH affected element names and their sizes
- *   6. focusBlock includes the finding's message and description
- *   7. hasFocusContext is true — AI uses evidence-specific prompt, not generic
+ * Every step runs PRODUCTION code (ADR-018; the drawer context, POST body,
+ * rec auto-resolution and prompt builders were inline copies — KI-25):
+ *   1–2 lib/scoring.js            fingerprint identity
+ *   3   lib/ask-context.js        buildAskDrawerContext (ReportClient onAskCernly)
+ *   4   lib/ask-context.js        buildAskRequestBody (AskCernlyDrawer POST body)
+ *   5–9 app/api/ask/route.js POST (Clerk, lib/store.js and fetch mocked) — the slug
+ *       lookup, rec auto-resolution and the system prompt actually sent to the model.
+ * The recommendation comes from lib/recommendations.js buildBaseRecommendations.
  */
-
+import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateIssueFingerprint, assignIssueFingerprintIds } from '../lib/scoring.js';
 
-// ─── 1. Fingerprint generation for uses-webp-images ───────────────────────────
+const SLUG = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890';
+let report, recs, sent, storeCalls;
+mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'owner' }) } });
+mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
+  getReportBySlug: async slug => { storeCalls.push(['getReportBySlug', slug]); return slug === SLUG ? structuredClone(report) : null; },
+  getReport: async id => { storeCalls.push(['getReport', id]); if (typeof id === 'string' && !/^\d+$/.test(id)) throw new Error('invalid input syntax for type integer'); return structuredClone(report); },
+  getRecommendationsByReport: async id => { storeCalls.push(['getRecommendationsByReport', id]); return structuredClone(recs); },
+  reserveAskSlot: async () => ({ allowed: true }),
+} });
+for (const m of ['log', 'warn', 'error']) mock.method(console, m, () => {});
+
+const { generateIssueFingerprint, assignIssueFingerprintIds } = await import('../lib/scoring.js');
+const { buildBaseRecommendations } = await import('../lib/recommendations.js');
+const { buildAskDrawerContext, buildAskRequestBody } = await import('../lib/ask-context.js');
+const { POST } = await import('../app/api/ask/route.js');
+
 const rawIssue = {
-  source: 'lh',
-  auditId: 'uses-webp-images',
-  message: 'Serve images in next-gen formats',
-  area: 'Performance',
-  severity: 'warning',
-  description: 'Image formats like WebP and AVIF often provide better compression than PNG or JPEG.',
+  source: 'lh', auditId: 'uses-webp-images', message: 'Serve images in next-gen formats', area: 'Performance', severity: 'warning',
+  description: 'Image formats like WebP and AVIF often provide better compression than PNG or JPEG.', displayValue: 'Est savings of 37 KiB',
   items: [
-    {
-      url: 'https://chrisbubny.me/wp-content/uploads/2024/03/post-grid-1.jpg',
-      label: 'post-grid-1.jpg',
-      wastedBytes: 28672,
-    },
-    {
-      url: 'https://chrisbubny.me/wp-content/uploads/2024/01/cb-logo.png',
-      label: 'cb-logo.png',
-      wastedBytes: 9216,
-    },
+    { url: 'https://chrisbubny.me/wp-content/uploads/2024/03/post-grid-1.jpg', label: 'post-grid-1.jpg', wastedBytes: 28672 },
+    { url: 'https://chrisbubny.me/wp-content/uploads/2024/01/cb-logo.png', label: 'cb-logo.png', wastedBytes: 9216 },
   ],
 };
-
-const fp = generateIssueFingerprint(rawIssue);
-assert.equal(fp, 'lh:uses-webp-images', 'generates correct fingerprint for uses-webp-images');
-console.log('✓ Step 1: fingerprint is lh:uses-webp-images');
-
-// ─── 2. assignIssueFingerprintIds sets fingerprintId ──────────────────────────
 const [withFp] = assignIssueFingerprintIds([rawIssue]);
-assert.equal(withFp.fingerprintId, 'lh:uses-webp-images', 'fingerprintId assigned to issue');
-console.log('✓ Step 2: fingerprintId assigned by assignIssueFingerprintIds');
+const built = buildBaseRecommendations([withFp], {});
+const imageRec = built.find(r => r.finding_fingerprints.includes('lh:uses-webp-images'));
 
-// ─── 3. drawerContext builder (from ReportClient.js onAskCernly) ──────────────
-function buildDrawerContext(iss, suggestedQ, matchedRec, extra) {
-  return {
-    title: iss.message,
-    category: iss.area,
-    detail: iss.description || iss.detail,
-    ...(iss.fingerprintId ? { _findingFingerprintId: iss.fingerprintId } : {}),
-    ...(matchedRec?.fingerprint ? { _recFingerprint: matchedRec.fingerprint } : {}),
-    ...(suggestedQ ? { _initialMessage: suggestedQ } : {}),
-    ...(extra?.element ? { _elementContext: extra.element } : {}),
-  };
-}
+process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
+beforeEach(() => {
+  sent = null; storeCalls = [];
+  report = { id: 42, slug: SLUG, userId: 'owner', url: 'https://chrisbubny.me/', scores: {}, issues: [withFp] };
+  recs = built;
+  globalThis.fetch = async (_u, o) => { sent = JSON.parse(o.body); return Response.json({ content: [{ type: 'text', text: 'Grounded answer' }] }); };
+});
+const post = body => POST(new Request('https://cernly.test/api/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }));
 
-const imageDeliveryRec = {
-  fingerprint: 'image-optimization',
-  title: 'Improve image delivery',
-};
-
-const drawerCtx = buildDrawerContext(
-  withFp,
-  'Why is this happening?',
-  imageDeliveryRec,
-  null
-);
-
-assert.equal(drawerCtx._findingFingerprintId, 'lh:uses-webp-images', 'drawerContext has findingFingerprintId');
-assert.equal(drawerCtx._recFingerprint, 'image-optimization', 'drawerContext has recFingerprint');
-assert.equal(drawerCtx._initialMessage, 'Why is this happening?', 'drawerContext has initialMessage');
-console.log('✓ Step 3: drawerContext built correctly from chip click');
-
-// ─── 4. POST body ─────────────────────────────────────────────────────────────
-function buildPostBody({ question, reportId, messages, findingFingerprintId, recFingerprint, elementContext }) {
-  return {
-    question,
-    reportId,
-    messages: (messages || []).slice(-6),
-    ...(findingFingerprintId ? { findingFingerprintId } : {}),
-    ...(recFingerprint ? { recFingerprint } : {}),
-    ...(elementContext ? { elementContext } : {}),
-  };
-}
-
-// Simulate the UUID slug that ReportClient.js sends as reportId
-const slugId = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890';
-
-const postBody = buildPostBody({
-  question: drawerCtx._initialMessage,
-  reportId: slugId,
-  messages: [],
-  findingFingerprintId: drawerCtx._findingFingerprintId,
-  recFingerprint: drawerCtx._recFingerprint || null,
+test('1–2. fingerprint identity is lh:uses-webp-images', () => {
+  assert.equal(generateIssueFingerprint(rawIssue), 'lh:uses-webp-images');
+  assert.equal(withFp.fingerprintId, 'lh:uses-webp-images');
+  assert.ok(imageRec, 'grouped into a recommendation');
+  assert.equal(imageRec.fingerprint, 'image-optimization');
 });
 
-assert.equal(postBody.reportId, slugId, 'POST body uses UUID slug as reportId');
-assert.equal(postBody.findingFingerprintId, 'lh:uses-webp-images', 'POST body has findingFingerprintId');
-assert.equal(postBody.recFingerprint, 'image-optimization', 'POST body has recFingerprint');
-console.log('✓ Step 4: POST body correct — UUID slug as reportId, both fingerprint IDs present');
+test('3–4. chip click → drawer context → POST body (finding-specific, slug as reportId)', () => {
+  const ctx = buildAskDrawerContext(withFp, 'Why is this happening?', imageRec, null);
+  assert.equal(ctx._findingFingerprintId, 'lh:uses-webp-images');
+  assert.equal(ctx._recFingerprint, 'image-optimization');
+  assert.equal(ctx._initialMessage, 'Why is this happening?');
+  const body = buildAskRequestBody({ question: ctx._initialMessage, reportId: SLUG, messages: [], findingFingerprintId: ctx._findingFingerprintId, recFingerprint: ctx._recFingerprint });
+  assert.equal(body.reportId, SLUG);
+  assert.equal(body.findingFingerprintId, 'lh:uses-webp-images');
+  assert.equal(body.recFingerprint, 'image-optimization');
+});
 
-// ─── 5. API auto-resolution (also tests no-rec-fingerprint path) ───────────────
-function resolveEffectiveRecFingerprint(recFingerprint, findingFingerprintId, recommendations) {
-  let effective = recFingerprint;
-  if (!effective && findingFingerprintId) {
-    const autoRec = (recommendations || []).find(r =>
-      Array.isArray(r.finding_fingerprints) &&
-      r.finding_fingerprints.includes(findingFingerprintId)
-    );
-    if (autoRec?.fingerprint) effective = autoRec.fingerprint;
-  }
-  return effective;
-}
+test('5. root cause: the route resolves the UUID slug with getReportBySlug, never the integer-PK lookup', async () => {
+  const res = await post({ question: 'Why is this happening?', reportId: SLUG, messages: [], findingFingerprintId: 'lh:uses-webp-images', recFingerprint: 'image-optimization' });
+  assert.equal(res.status, 200);
+  assert.ok(storeCalls.some(([fn, a]) => fn === 'getReportBySlug' && a === SLUG));
+  assert.ok(!storeCalls.some(([fn, a]) => fn === 'getReport' && a === SLUG), 'slug never passed to getReport');
+});
 
-const mockRecs = [
-  {
-    fingerprint: 'image-optimization',
-    title: 'Improve image delivery',
-    finding_fingerprints: ['lh:uses-webp-images', 'lh:uses-optimized-images'],
-    supporting_findings: [
-      {
-        message: 'Serve images in next-gen formats',
-        severity: 'warning',
-        description: 'Image formats like WebP and AVIF often provide better compression.',
-        displayValue: '28 KiB total',
-        items: [
-          {
-            url: 'https://chrisbubny.me/wp-content/uploads/2024/03/post-grid-1.jpg',
-            label: 'post-grid-1.jpg',
-            wastedBytes: 28672,
-          },
-          {
-            url: 'https://chrisbubny.me/wp-content/uploads/2024/01/cb-logo.png',
-            label: 'cb-logo.png',
-            wastedBytes: 9216,
-          },
-        ],
-      },
-    ],
-  },
-];
+test('6–7. both affected elements, with sizes, and the finding reach the model', async () => {
+  await post({ question: 'Why is this happening?', reportId: SLUG, messages: [], findingFingerprintId: 'lh:uses-webp-images', recFingerprint: 'image-optimization' });
+  const sys = sent.system;
+  assert.match(sys, /FOCUS FINDING \[lh:uses-webp-images\]/);
+  assert.ok(sys.includes('Serve images in next-gen formats'));
+  assert.ok(sys.includes('WebP and AVIF'), 'finding description');
+  assert.match(sys, /RECOMMENDATION IN FOCUS: /);
+  assert.ok(sys.includes(imageRec.title));
+  for (const name of ['post-grid-1.jpg', 'cb-logo.png']) assert.ok(sys.includes(name), `includes ${name}`);
+  assert.ok(sys.includes('28672') && sys.includes('9216'), 'measured sizes forwarded verbatim');
+  assert.ok(!sys.includes('[object Object]'));
+});
 
-// Client sent recFingerprint — should use it directly
-const explicit = resolveEffectiveRecFingerprint('image-optimization', 'lh:uses-webp-images', mockRecs);
-assert.equal(explicit, 'image-optimization', 'uses explicit recFingerprint when sent');
+test('8. auto-resolution: no recFingerprint sent → the rec is resolved from finding_fingerprints', async () => {
+  const res = await post({ question: 'Why is this happening?', reportId: SLUG, messages: [], findingFingerprintId: 'lh:uses-webp-images' });
+  assert.equal(res.status, 200);
+  assert.match(sent.system, /RECOMMENDATION IN FOCUS: /);
+  assert.ok(sent.system.includes('cb-logo.png'));
+});
 
-// Client did not send recFingerprint — should auto-resolve
-const autoResolved = resolveEffectiveRecFingerprint(null, 'lh:uses-webp-images', mockRecs);
-assert.equal(autoResolved, 'image-optimization', 'auto-resolves image-optimization from lh:uses-webp-images');
-console.log('✓ Step 5: auto-resolution works for uses-webp-images → image-optimization');
-
-// ─── 6. focusBlock builder — finding-level context ────────────────────────────
-const allIssues = [withFp];
-const focusIssue = allIssues.find(i => i.fingerprintId === 'lh:uses-webp-images');
-assert.ok(focusIssue, 'focusIssue found in issues array');
-
-function buildFocusBlock(focusIssue) {
-  if (!focusIssue) return '';
-  const lines = [];
-  lines.push(`\nFOCUS FINDING:`);
-  lines.push(`  Area: ${focusIssue.area || 'unknown'}`);
-  lines.push(`  Issue: ${focusIssue.message}`);
-  if (focusIssue.description) lines.push(`  Description: ${focusIssue.description}`);
-  if (focusIssue.displayValue) lines.push(`  Value: ${focusIssue.displayValue}`);
-  return lines.join('\n') + '\n';
-}
-
-const focusBlock = buildFocusBlock(focusIssue);
-assert.ok(focusBlock.includes('FOCUS FINDING'), 'focusBlock has header');
-assert.ok(focusBlock.includes('Serve images in next-gen formats'), 'focusBlock includes finding message');
-assert.ok(focusBlock.includes('WebP and AVIF'), 'focusBlock includes finding description');
-console.log('✓ Step 6: focusBlock built from finding with message and description');
-
-// ─── 7. focusRecBlock builder — includes both affected elements ────────────────
-function buildFocusRecBlock(effectiveRecFp, recommendations) {
-  if (!effectiveRecFp) return '';
-  const focusRec = (recommendations || []).find(r => r.fingerprint === effectiveRecFp);
-  if (!focusRec) return '';
-
-  const findingLines = (focusRec.supporting_findings || []).slice(0, 8).map(f => {
-    const itemNote = f.items?.length
-      ? ' [affected: ' + f.items.slice(0, 5).map(it => {
-          const name = it.label || (it.url ? it.url.split('/').pop().split('?')[0] || it.url : '');
-          // support wastedBytes as well as wastedMs
-          const ms = it.wastedMs != null ? `${it.wastedMs}ms wasted`
-                   : it.wastedBytes != null ? `${Math.round(it.wastedBytes / 1024)}KB savings`
-                   : '';
-          return [name, ms].filter(Boolean).join(' ');
-        }).filter(Boolean).join(', ') + ']'
-      : '';
-    return `  - [${(f.severity || 'issue').toUpperCase()}] ${f.message}${itemNote}`;
-  }).join('\n');
-
-  return `\nRECOMMENDATION IN FOCUS: ${focusRec.title}\nSupporting findings:\n${findingLines}\n`;
-}
-
-const focusRecBlock = buildFocusRecBlock('image-optimization', mockRecs);
-
-assert.ok(focusRecBlock.includes('RECOMMENDATION IN FOCUS'), 'focusRecBlock has header');
-assert.ok(focusRecBlock.includes('Improve image delivery'), 'focusRecBlock has rec title');
-assert.ok(focusRecBlock.includes('Serve images in next-gen formats'), 'focusRecBlock includes finding message');
-assert.ok(focusRecBlock.includes('post-grid-1.jpg'), 'focusRecBlock includes post-grid image');
-assert.ok(focusRecBlock.includes('cb-logo.png'), 'focusRecBlock includes cb-logo image');
-console.log('✓ Step 7: focusRecBlock includes BOTH affected elements (post-grid-1.jpg and cb-logo.png)');
-
-// ─── 8. hasFocusContext — AI uses evidence-specific prompt ────────────────────
-const hasFocusContext = !!(autoResolved || 'lh:uses-webp-images' || null);
-assert.ok(hasFocusContext, 'hasFocusContext is true when findingFingerprintId or recFingerprint present');
-console.log('✓ Step 8: hasFocusContext=true — AI will use finding-specific guidance, not generic');
-
-// ─── 9. Root cause regression guard ──────────────────────────────────────────
-// The access helper retains slug lookup; route-level execution is covered by
-// phase1-access.test.mjs, including rejection before quota/evidence/AI work.
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-const routeSource = readFileSync(resolve(process.cwd(), 'app/api/ask/route.js'), 'utf8');
-const accessSource = readFileSync(resolve(process.cwd(), 'lib/report-access.js'), 'utf8');
-assert.ok(routeSource.includes('authorizeReport({ slug: reportId }, userId)'));
-assert.ok(accessSource.includes('getReportBySlug(slug)'));
-console.log('✓ Step 9: route uses the authorized slug lookup');
-
-
-console.log('\n✅ All image-delivery chip regression tests passed');
-console.log('   Scenario: "Why is this happening?" chip on "Improve image delivery"');
-console.log('   Finding: lh:uses-webp-images | Rec: image-optimization');
-console.log('   Both affected elements reach the AI: post-grid-1.jpg, cb-logo.png');
+test('9. focus context selects the evidence-specific instruction, not the generic one', async () => {
+  await post({ question: 'Why is this happening?', reportId: SLUG, messages: [], findingFingerprintId: 'lh:uses-webp-images' });
+  assert.ok(sent.system.includes('When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the context, answer specifically'));
+});

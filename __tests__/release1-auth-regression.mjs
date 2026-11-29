@@ -1,217 +1,178 @@
 /**
  * __tests__/release1-auth-regression.mjs
  *
- * Regression tests for Release 1 security changes.
+ * Release 1 security regressions — library level. Every assertion runs PRODUCTION
+ * code (ADR-018; this file was source-text greps of routes and lib files — KI-25):
  *
- * Verifies:
- *   1. /api/analyze requires authentication → 401 for unauthenticated callers
- *   2. /api/ask requires authentication → 401 for unauthenticated callers
- *   3. Stripe session_id validation rejects arbitrary strings
- *   4. Stripe session_id validation rejects paid sessions for the wrong report
- *   5. Scan history cannot expose another user's reports
- *   6. Pro subscription grants PDF only to reports the subscriber is authorized to view
- *   7. Store: getReportsByDomain returns [] when userId is absent (fail closed)
- *   8. Store: ASK_LIMIT constant is exported and is a positive integer
- *   9. Store: PRO_SCAN_LIMIT constant is exported and is > FREE_SCAN_LIMIT
+ *   lib/stripe-session.js  isValidPaidStripeSession   (Stripe SDK mocked)
+ *   lib/store.js           getReportsByDomain, reserveAskSlot, limit constants
+ *                          (pg mocked via __tests__/helpers/pg-mock.mjs; the SQL and
+ *                          bound parameters asserted are the ones actually executed)
+ *   lib/analyzers/ai.js, lib/recommendations.js, lib/guidance.js
+ *                          cost instrumentation (fetch mocked; console captured)
  *
- * These tests exercise module logic and helper contracts. They do not make
- * real HTTP requests, DB calls, or Stripe API calls — those require a running
- * environment.
+ * Route-level gates (401 before work, PDF/report purchase checks, Ask quota order,
+ * Pro scan limit) are in __tests__/release1-runtime-auth.mjs.
  *
- * Run: node __tests__/release1-auth-regression.mjs
+ * Limits: pg is mocked, so the ON CONFLICT … WHERE ceiling is exercised against an
+ * in-memory emulation of that statement. Real PostgreSQL concurrency is covered only
+ * by __tests__/ask-quota-integration.mjs (npm test -- --with-db, non-production DB).
  */
-
+import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { installPgMock } from './helpers/pg-mock.mjs';
 
-// ---------------------------------------------------------------------------
-// 1. Verify auth blocks in route source — check that the 401 guard is present
-//    before any analyzer call or DB read in each protected route.
-// ---------------------------------------------------------------------------
+// ── Mocks ────────────────────────────────────────────────────────────────────
+const SESSIONS = {};
+let stripeCalls = [];
+class StripeStub {
+  constructor(key) { this.key = key; }
+  checkout = { sessions: { retrieve: async id => {
+    stripeCalls.push(id);
+    const s = SESSIONS[id];
+    if (s instanceof Error) throw s;
+    if (!s) { const e = new Error(`No such checkout.session: '${id}'`); e.type = 'StripeInvalidRequestError'; throw e; }
+    return s;
+  } } };
+}
+mock.module('stripe', { defaultExport: StripeStub });
+const db = installPgMock();
 
-import { readFileSync } from 'node:fs';
+const { isValidPaidStripeSession } = await import('../lib/stripe-session.js');
+const store = await import('../lib/store.js');
+const { runAssessment } = await import('../lib/analyzers/ai.js');
+const { enrichRecommendationsWithAI, buildBaseRecommendations } = await import('../lib/recommendations.js');
+const { generateGuidancePlan } = await import('../lib/guidance.js');
 
-function readRoute(path) {
-  return readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+beforeEach(() => { db.reset(); stripeCalls = []; process.env.STRIPE_SECRET_KEY = 'sk_test_stub'; process.env.ANTHROPIC_API_KEY = 'sk-test-fake'; });
+const quiet = async fn => { const saved = {}, logs = []; for (const m of ['log', 'warn', 'error', 'info']) { saved[m] = console[m]; console[m] = (...a) => logs.push(a.join(' ')); } try { return { value: await fn(), logs }; } finally { Object.assign(console, saved); } };
+
+// ── Stripe session validation (fails closed) ─────────────────────────────────
+const PAID = { payment_status: 'paid', mode: 'payment', metadata: { reportSlug: 'abc-123', reportId: '42' } };
+Object.assign(SESSIONS, {
+  cs_valid: PAID,
+  cs_unpaid: { ...PAID, payment_status: 'unpaid' },
+  cs_subscription: { ...PAID, mode: 'subscription' },
+  cs_no_meta: { ...PAID, metadata: {} },
+  cs_other_id: { ...PAID, metadata: { reportId: '99' } },
+  cs_throws: new Error('stripe network down'),
+  cs_getter_throws: { get payment_status() { throw new Error('boom'); }, mode: 'payment', metadata: PAID.metadata },
+});
+
+test('Stripe: a paid one-time session for this report passes', async () => {
+  assert.equal(await isValidPaidStripeSession('cs_valid', 'abc-123', 42), true);
+  assert.deepEqual(stripeCalls, ['cs_valid'], 'validated against Stripe, not trusted from the query string');
+});
+
+for (const [name, args] of [
+  ['missing session id', [null, 'abc-123', 42]],
+  ['non-string session id', [{ id: 'cs_valid' }, 'abc-123', 42]],
+  ['arbitrary string that is not a Stripe session', ['arbitrary-string', 'abc-123', 42]],
+  ['unpaid session', ['cs_unpaid', 'abc-123', 42]],
+  ['subscription-mode session', ['cs_subscription', 'abc-123', 42]],
+  ['session with no report metadata', ['cs_no_meta', 'abc-123', 42]],
+  ['cross-report: different slug', ['cs_valid', 'different-slug', 42]],
+  ['cross-report: different integer id', ['cs_other_id', null, 42]],
+  ['Stripe API error', ['cs_throws', 'abc-123', 42]],
+  ['exception while reading the session', ['cs_getter_throws', 'abc-123', 42]],
+]) {
+  test(`Stripe: ${name} → false (fail closed)`, async () => {
+    const { value } = await quiet(() => isValidPaidStripeSession(...args));
+    assert.equal(value, false);
+  });
 }
 
-const analyzeRoute   = readRoute('app/api/analyze/route.js');
-const askRoute       = readRoute('app/api/ask/route.js');
-const scanHistRoute  = readRoute('app/api/scan-history/route.js');
-const reportRoute    = readRoute('app/api/report/route.js');
-const pdfRoute       = readRoute('app/api/report/[slug]/pdf/route.js');
-const stripeSession  = readRoute('lib/stripe-session.js');
-const storeSource    = readRoute('lib/store.js');
+test('Stripe: no STRIPE_SECRET_KEY → false without calling Stripe', async () => {
+  delete process.env.STRIPE_SECRET_KEY;
+  const { value } = await quiet(() => isValidPaidStripeSession('cs_valid', 'abc-123', 42));
+  assert.equal(value, false);
+  assert.equal(stripeCalls.length, 0);
+});
 
-// Helper: find the character index of a string in source
-function indexOf(src, str) { return src.indexOf(str); }
-
-// ── Test 1: /api/analyze returns 401 before running analyzers ───────────────
-{
-  // The 401 guard must appear before the first analyzer import use
-  const authGuard = indexOf(analyzeRoute, "status: 401");
-  const runLh     = indexOf(analyzeRoute, "runLighthouse(");
-  assert.ok(authGuard !== -1, 'analyze route must contain a 401 response');
-  assert.ok(authGuard < runLh, '401 guard must appear before runLighthouse() call');
-  console.log('✓ /api/analyze: 401 guard is present before analyzers');
+// ── Scan history isolation ───────────────────────────────────────────────────
+for (const uid of [null, undefined, '']) {
+  test(`getReportsByDomain(${JSON.stringify(uid)}) fails closed with no query`, async () => {
+    assert.deepEqual(await store.getReportsByDomain('site.test', uid), []);
+    assert.equal(db.calls.length, 0);
+  });
 }
 
-// ── Test 2: /api/ask returns 401 before touching Anthropic API ──────────────
-{
-  const authGuard  = indexOf(askRoute, "status: 401");
-  const apiKeyUse  = indexOf(askRoute, "ANTHROPIC_API_KEY");
-  assert.ok(authGuard !== -1, 'ask route must contain a 401 response');
-  assert.ok(authGuard < apiKeyUse, '401 guard must appear before ANTHROPIC_API_KEY use');
-  console.log('✓ /api/ask: 401 guard is present before AI call');
+test('getReportsByDomain filters by the caller with a bound parameter, never interpolation', async () => {
+  db.onQuery(/FROM reports/, () => ({ rows: [{ id: 1, slug: 's', url: 'https://site.test/', scores: '{"performance":50}', ai_summary: null, created_at: '2026-11-01' }] }));
+  const rows = await store.getReportsByDomain('www.site.test', "user_a' OR '1'='1");
+  assert.equal(rows.length, 1);
+  const { sql, params } = db.calls.find(c => /FROM reports/.test(c.sql));
+  assert.match(sql, /AND user_id = \$2/);
+  assert.equal(params[1], "user_a' OR '1'='1", 'user id travels as a parameter');
+  assert.ok(!sql.includes('user_a'), 'user id never appears in SQL text');
+});
+
+// ── Limits ───────────────────────────────────────────────────────────────────
+test('store exports FREE_SCAN_LIMIT=3, PRO_SCAN_LIMIT=15, ASK_LIMIT=100', () => {
+  assert.equal(store.FREE_SCAN_LIMIT, 3);
+  assert.equal(store.PRO_SCAN_LIMIT, 15);
+  assert.equal(store.ASK_LIMIT, 100);
+});
+
+// ── Atomic Ask quota reservation ─────────────────────────────────────────────
+// In-memory emulation of the executed statement: INSERT … ON CONFLICT DO UPDATE
+// SET ask_count = ask_count + 1 WHERE ask_count < $2 RETURNING ask_count.
+function emulateAskUsage(start = 0) {
+  const state = { count: start };
+  db.onQuery(/INSERT INTO ask_usage/, (sql, [, limit]) => {
+    assert.match(sql, /WHERE ask_usage\.ask_count < \$2/, 'ceiling enforced in the UPDATE');
+    assert.match(sql, /RETURNING ask_count/);
+    if (state.count === 0) { state.count = 1; return { rows: [{ ask_count: 1 }] }; }
+    if (state.count < limit) { state.count += 1; return { rows: [{ ask_count: state.count }] }; }
+    return { rows: [] };
+  });
+  return state;
 }
 
-// ── Test 3: /api/scan-history requires auth ──────────────────────────────────
-{
-  const authGuard = indexOf(scanHistRoute, "status: 401");
-  assert.ok(authGuard !== -1, 'scan-history must contain a 401 response');
-  // Must also filter by userId — the query must not be issued without one
-  assert.ok(scanHistRoute.includes('slimUserId'), 'scan-history must use slimUserId variable');
-  assert.ok(scanHistRoute.includes('if (!slimUserId)'), 'scan-history must guard on slimUserId');
-  console.log('✓ /api/scan-history: 401 guard and userId filter present');
+test('reserveAskSlot: executes the ceiling statement with the user and ASK_LIMIT as parameters', async () => {
+  emulateAskUsage();
+  const r = await store.reserveAskSlot('user_a');
+  assert.deepEqual(r, { allowed: true, count: 1, limit: 100 });
+  const { params } = db.calls.find(c => /INSERT INTO ask_usage/.test(c.sql));
+  assert.deepEqual(params, ['user_a', 100]);
+});
+
+test('reserveAskSlot: 0 rows returned (ceiling hit) → allowed:false', async () => {
+  emulateAskUsage(100);
+  assert.deepEqual(await store.reserveAskSlot('user_a'), { allowed: false, count: 100, limit: 100 });
+});
+
+test('reserveAskSlot: 120 concurrent requests → exactly 100 allowed (emulated statement)', async () => {
+  const state = emulateAskUsage();
+  const results = await Promise.all(Array.from({ length: 120 }, () => store.reserveAskSlot('user_a')));
+  assert.equal(results.filter(r => r.allowed).length, 100);
+  assert.equal(results.filter(r => !r.allowed).length, 20);
+  assert.equal(state.count, 100, 'counter never exceeds the limit');
+});
+
+// ── Cost instrumentation in every AI caller ──────────────────────────────────
+// (AI Summary: __tests__/ai-summary-token-budget.mjs; Ask: release1-runtime-auth.mjs)
+const usageReply = text => async () => Response.json({ model: 'claude-haiku-5-5', stop_reason: 'end_turn', usage: { input_tokens: 1234, output_tokens: 321 }, content: [{ type: 'text', text }] });
+const ISSUES = [{ fingerprintId: 'seo:meta_desc_missing', canonicalFingerprintId: 'seo:meta_desc_missing', source: 'seo', checkId: 'meta_desc_missing', severity: 'critical', area: 'SEO', message: 'Meta description is missing', fix: 'Add one.' }];
+const RECS = buildBaseRecommendations(ISSUES, {});
+const SCORES = { performance: 50, seo: 60, security: 70, accessibility: 80 };
+const STATUSES = { performance: { status: 'completed' }, seo: { status: 'completed' }, security: { status: 'completed' }, accessibility: { status: 'completed' } };
+
+// Guidance logs cost on ai_success only (after validation), so it gets a valid plan;
+// the others log on api_success, before parsing.
+const VALID_PLAN = JSON.stringify({ evidenceSummary: 'Meta description is missing on this page.', steps: [{ title: 'Add a meta description', owner: { action: 'Write one sentence describing the page.' }, developer: { action: 'Add <meta name="description"> to the head.' } }] });
+for (const [label, run, text] of [
+  ['Assessment (lib/analyzers/ai.js)', () => runAssessment({ url: 'https://site.test/', recommendations: RECS, scores: SCORES, auditStatuses: STATUSES, issues: ISSUES }), 'not json'],
+  ['Recommendation enrichment (lib/recommendations.js)', () => enrichRecommendationsWithAI(RECS, { url: 'https://site.test/', scores: SCORES, auditStatuses: STATUSES }), 'not json'],
+  ['Guidance (lib/guidance.js)', () => generateGuidancePlan(RECS[0], 'site.test', 'owner', null, null, 'https://site.test/'), VALID_PLAN],
+]) {
+  test(`${label}: logs input_tokens, output_tokens and est_cost_usd; never the API key`, async () => {
+    globalThis.fetch = usageReply(text);
+    const { logs } = await quiet(async () => { try { await run(); } catch { /* output validity is not under test */ } });
+    const line = logs.find(l => /input_tokens\D+1234/.test(l));
+    assert.ok(line, `a cost line is logged (got: ${logs.slice(0, 3).join(' | ')})`);
+    assert.match(line, /output_tokens\D+321/);
+    assert.match(line, /est_cost_usd/);
+    assert.ok(!logs.some(l => l.includes('sk-test-fake')), 'API key never logged');
+  });
 }
-
-// ── Test 4: lib/store.js getReportsByDomain fails closed without userId ──────
-{
-  // The function must return early with [] when userId is falsy
-  assert.ok(storeSource.includes("if (!userId) return [];"),
-    'getReportsByDomain must return [] immediately when userId is absent');
-  // The query must include AND user_id = $2
-  assert.ok(storeSource.includes('AND user_id = $2'),
-    'getReportsByDomain SQL must filter by user_id');
-  console.log('✓ store.getReportsByDomain: fails closed without userId, filters by user_id');
-}
-
-// ── Test 5: /api/report arbitrary session_id is not trusted ──────────────────
-{
-  // The old vulnerability: const isStripeSession = !!sessionId;
-  // That line must NOT be present
-  assert.ok(!reportRoute.includes('const isStripeSession = !!sessionId'),
-    'report route must NOT trust arbitrary session_id strings');
-  // Must call the validated helper
-  assert.ok(reportRoute.includes('isValidPaidStripeSession'),
-    'report route must call isValidPaidStripeSession()');
-  console.log('✓ /api/report: arbitrary session_id is no longer trusted');
-}
-
-// ── Test 6: /api/report/[slug]/pdf arbitrary session_id not trusted ──────────
-{
-  assert.ok(!pdfRoute.includes('const canAccess = report.paid || !!sessionId'),
-    'pdf route must NOT use the old !!sessionId shortcut');
-  assert.ok(pdfRoute.includes('isValidPaidStripeSession'),
-    'pdf route must call isValidPaidStripeSession()');
-  assert.ok(pdfRoute.includes('getUserSubscription'),
-    'pdf route must check Pro subscription for owners');
-  console.log('✓ /api/report/[slug]/pdf: old !!sessionId shortcut removed; Stripe validation + Pro check present');
-}
-
-// ── Test 7: lib/stripe-session.js fails closed ───────────────────────────────
-{
-  // Must verify payment_status === 'paid'
-  assert.ok(stripeSession.includes("payment_status !== 'paid'"),
-    'stripe-session must verify payment_status');
-  // Must verify mode === 'payment'
-  assert.ok(stripeSession.includes("mode !== 'payment'"),
-    'stripe-session must verify mode=payment (not subscription)');
-  // Must return false (not true) on catch
-  const catchIdx  = stripeSession.lastIndexOf('} catch');
-  const returnFalseAfterCatch = stripeSession.slice(catchIdx).includes('return false');
-  assert.ok(returnFalseAfterCatch, 'stripe-session must return false on any error');
-  // Must reject sessions with no report metadata
-  assert.ok(stripeSession.includes('!metaSlug && !metaId'),
-    'stripe-session must deny sessions with no report metadata');
-  console.log('✓ lib/stripe-session: fails closed; payment_status, mode, and metadata validated');
-}
-
-// ── Test 8: Cross-report session rejection (logic check) ─────────────────────
-{
-  // The validation logic: if metaSlug is set and doesn't match reportSlug → false
-  // Extract the relevant comparison lines from source
-  assert.ok(stripeSession.includes('metaSlug !== String(reportSlug)'),
-    'stripe-session must reject slug mismatch');
-  assert.ok(stripeSession.includes('String(metaId) !== String(reportIntId)'),
-    'stripe-session must reject id mismatch');
-  console.log('✓ lib/stripe-session: session bound to specific report (slug + id mismatch → rejected)');
-}
-
-// ── Test 9: Ask Cernly atomic quota reservation ───────────────────────────────
-{
-  // reserveAskSlot must be imported — it's the single atomic entrypoint
-  assert.ok(askRoute.includes('reserveAskSlot'),
-    'ask route must call reserveAskSlot (atomic check+increment)');
-  assert.ok(askRoute.includes('ask_limit_reached'),
-    'ask route must return ask_limit_reached error when ceiling hit');
-  // reserveAskSlot must be called BEFORE the Anthropic API call
-  const reserveIdx  = indexOf(askRoute, 'reserveAskSlot(userId)');
-  const apiCallIdx  = indexOf(askRoute, 'tryModel(model)');
-  assert.ok(reserveIdx !== -1, 'reserveAskSlot must be present in ask route');
-  assert.ok(reserveIdx < apiCallIdx,
-    'reserveAskSlot must be called before the Anthropic API call');
-  // No post-success increment — slot consumed at reservation time
-  assert.ok(!askRoute.includes('incrementAskCount'),
-    'ask route must NOT call incrementAskCount (replaced by reserveAskSlot)');
-  console.log('✓ /api/ask: atomic quota reservation (reserveAskSlot) enforced before AI call');
-}
-
-// ── Test 10: Store exports limit constants ───────────────────────────────────
-{
-  assert.ok(storeSource.includes('export { FREE_SCAN_LIMIT, PRO_SCAN_LIMIT, ASK_LIMIT }'),
-    'store.js must export FREE_SCAN_LIMIT, PRO_SCAN_LIMIT, ASK_LIMIT');
-  assert.ok(storeSource.includes('const PRO_SCAN_LIMIT  = 15'),
-    'PRO_SCAN_LIMIT must be 15');
-  assert.ok(storeSource.includes('const ASK_LIMIT       = 100'),
-    'ASK_LIMIT must be 100');
-  console.log('✓ store.js: FREE_SCAN_LIMIT=3, PRO_SCAN_LIMIT=15, ASK_LIMIT=100 exported');
-}
-
-// ── Test 11: Pro scan limit enforced in analyze route ────────────────────────
-{
-  assert.ok(analyzeRoute.includes('PRO_SCAN_LIMIT'),
-    'analyze route must import and apply PRO_SCAN_LIMIT');
-  // The old code only enforced FREE_SCAN_LIMIT for !isPro users; now both limits apply
-  assert.ok(analyzeRoute.includes('isPro ? PRO_SCAN_LIMIT : FREE_SCAN_LIMIT'),
-    'analyze route must select limit based on isPro');
-  console.log('✓ /api/analyze: Pro scan limit (15/month) enforced alongside free limit');
-}
-
-// ── Test 12: Cost instrumentation present in all AI callers ──────────────────
-{
-  const aiJs     = readRoute('lib/analyzers/ai.js');
-  const recsJs   = readRoute('lib/recommendations.js');
-  const guidJs   = readRoute('lib/guidance.js');
-
-  for (const [label, src] of [
-    ['ai.js (AI Summary)',     aiJs],
-    ['ai.js (Assessment)',     aiJs],
-    ['recommendations.js',     recsJs],
-    ['guidance.js',            guidJs],
-    ['ask/route.js',           askRoute],
-  ]) {
-    assert.ok(src.includes('input_tokens'),
-      `${label} must log input_tokens`);
-    assert.ok(src.includes('output_tokens'),
-      `${label} must log output_tokens`);
-    assert.ok(src.includes('est_cost_usd'),
-      `${label} must log est_cost_usd or est_cost_usd_estimate`);
-  }
-  // Verify API keys are never logged
-  for (const [label, src] of [
-    ['ai.js',             aiJs],
-    ['recommendations',   recsJs],
-    ['guidance',          guidJs],
-    ['ask route',         askRoute],
-  ]) {
-    const logLines = src.split('\n').filter(l => l.includes('console.') && l.includes('apiKey'));
-    assert.equal(logLines.length, 0,
-      `${label} must never log the API key (found ${logLines.length} suspect lines)`);
-  }
-  console.log('✓ Cost instrumentation: input_tokens, output_tokens, est_cost_usd logged in all AI callers');
-  console.log('✓ API key never logged in any AI caller');
-}
-
-console.log('\n✅ All release1-auth-regression tests passed');
-console.log('   Verified: auth gates, session_id validation, cross-report rejection,');
-console.log('             userId filter in scan history, usage limits, cost instrumentation');

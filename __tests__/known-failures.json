@@ -2,33 +2,13 @@
   "_comment": "Documented failing tests. scripts/run-tests.mjs (npm test) compares at test level: a listed file is KNOWN FAIL only when exactly these tests fail. Any other failure is NEW FAIL; a listed test that passes is UNEXPECTED PASS (remove its entry and the docs/known-issues.md row). Never add an entry to hide a regression — each needs an issue ID and a diagnosis. Recorded 2026-11-29 against main @ 7d293ce; all fail identically there.",
   "failures": [
     {
-      "file": "__tests__/implementation-pass1.mjs",
-      "issue": "KI-19",
-      "failing": ["Fabrication prohibition is after existing findings instruction and before CMS tailoring"],
-      "diagnosis": "Stale source marker. The test searches app/api/ask/route.js for 'formatPlatformContext(detectedPlatform)'; the call now takes a second argument, so indexOf returns -1. Prompt order is intact (findings instruction l.339 < prohibition l.343 < platform context l.345). Needs conversion to a handler-level prompt-order assertion."
-    },
-    {
-      "file": "__tests__/phase1-access.test.mjs",
-      "issue": "KI-20",
-      "failing": ["Vision: signed-in public-report viewer is allowed"],
-      "diagnosis": "Decision conflict. 1b3d7d8 (2026-11-04) made /api/vision owner-only on purpose; the Phase 1 contract (CLAUDE.md, ADR-013) and this test (2026-11-02) allow signed-in public-report viewers. Owner decision required before either side changes."
-    },
-    {
-      "file": "__tests__/phase2-dependency.test.mjs",
-      "issue": "KI-21",
-      "failing": ["Actual Lighthouse output keeps an informative tree after 30 other issues; recommendations preserve its scored evidence"],
-      "diagnosis": "Superseded identity. The test looks up a per-finding rec 'lh:network-dependency-tree-insight'; since 201086f (2026-11-04) that audit belongs to the 'request-chain' group, so the lookup is undefined. The evidence assertions should target the group rec containing the finding; confirm before changing."
-    },
-    {
-      "file": "lib/__tests__/milestone1.test.mjs",
-      "issue": "KI-22",
-      "failing": ["source uses the priority chain in the assessment linkedRec display", "Milestone 1 — Cernly's Take impact field priority chain"],
-      "diagnosis": "Stale source grep. Looks for 'linkedRec?.why_it_matters || linkedRec?.what_we_found'; ReportClient now renders displayRec.why_it_matters || displayRec.what_we_found || displayRec.explanation with displayRec = linkedRec when an assessment exists. Behavior appears intact; needs a rendered-component test."
-    },
-    {
       "file": "lib/__tests__/stage2.test.mjs",
       "issue": "KI-23",
-      "failing": ["2 failed audits → correct ran/failed lists and a non-null limitations message", "single failed audit uses singular grammar in limitations", "buildCoverageSummary"],
+      "failing": [
+        "2 failed audits → correct ran/failed lists and a non-null limitations message",
+        "single failed audit uses singular grammar in limitations",
+        "buildCoverageSummary"
+      ],
       "diagnosis": "Assertions target superseded copy ('audit could', 'do not'). buildCoverageSummary now says '<Areas> data was/were unavailable for this scan — treat any conclusions about that area/those areas with caution.' Grammar agreement and area naming still hold. Updating expected copy is a product-copy decision."
     }
   ]

@@ -15,8 +15,8 @@
  *
  * STRUCTURAL GUARDS (section S) remain source checks. They assert that removed
  * workarounds stay removed and that React state wiring exists. They are NOT
- * behavioral coverage: drawer open/close/expand interactions need a browser
- * harness (Playwright, docs/known-issues.md KI-13). Keep them until then.
+ * behavioral coverage. The browser harness now exists (npm run test:browser);
+ * replacing these guards with browser interactions is tracked as KI-28.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

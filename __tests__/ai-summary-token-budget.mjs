@@ -37,22 +37,29 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+// PRODUCTION code (ADR-018; previously source-text greps of lib/analyzers/ai.js — KI-25):
+// runAiSummary is called with fetch mocked, so the assertions read the request
+// actually sent to Anthropic and the result actually returned.
+import { runAiSummary } from '../lib/analyzers/ai.js';
 
-const __dir = dirname(fileURLToPath(import.meta.url));
-const root  = resolve(__dir, '..');
-const src   = (rel) => readFile(resolve(root, rel), 'utf-8');
-
-// ─── Load source ─────────────────────────────────────────────────────────────
-let aiSrc;
-try {
-  aiSrc = await src('lib/analyzers/ai.js');
-} catch (e) {
-  console.error('Failed to read lib/analyzers/ai.js:', e.message);
-  process.exit(1);
+process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
+const SCAN = { url: 'https://site.test/', scores: { performance: 41, seo: 78, security: 90, accessibility: 88 },
+  auditStatuses: { performance: { status: 'completed' }, seo: { status: 'completed' }, security: { status: 'completed' }, accessibility: { status: 'completed' } },
+  issues: [{ fingerprintId: 'seo:meta_desc_missing', severity: 'critical', area: 'SEO', message: 'Meta description is missing' }] };
+let lastBody = null;
+async function summarize(reply) {
+  globalThis.fetch = async (_u, o) => { lastBody = JSON.parse(o.body); return Response.json({ model: 'claude-haiku-5-5', usage: { input_tokens: 900, output_tokens: 300 }, ...reply }); };
+  const logs = [], saved = {};
+  for (const m of ['log', 'warn', 'error']) { saved[m] = console[m]; console[m] = (...a) => logs.push(a.join(' ')); }
+  try { return { result: await runAiSummary(SCAN), body: lastBody, logs }; }
+  finally { Object.assign(console, saved); }
 }
+const validJson = JSON.stringify({ summary: 'Performance scored 41/100; add a meta description.', siteType: null, uxInsights: null, discoveries: [], sectionSummaries: {} });
+const ok        = await summarize({ stop_reason: 'end_turn', content: [{ type: 'text', text: validJson }] });
+// A max_tokens response whose text happens to parse: only a guard placed BEFORE JSON.parse returns 'truncated'.
+const truncated = await summarize({ stop_reason: 'max_tokens', content: [{ type: 'text', text: validJson }] });
+const badJson   = await summarize({ stop_reason: 'end_turn', content: [{ type: 'text', text: '{"summary": "cut' }] });
+const prompt = ok.body.messages[0].content;
 
 // ─── Token estimator ─────────────────────────────────────────────────────────
 function estimateTokens(text) {
@@ -175,17 +182,11 @@ function test(name, fn) {
 console.log('\nSection 1: max_tokens configuration');
 
 test('AI Summary max_tokens is 2000', () => {
-  assert.ok(
-    aiSrc.includes('max_tokens: 2000'),
-    'max_tokens must be 2000 — raised from 1600 to handle verbose worst-case responses'
-  );
+  assert.equal(ok.body.max_tokens, 2000, 'max_tokens sent to Anthropic must be 2000 — raised from 1600 for verbose worst-case responses');
 });
 
 test('Old 1600 limit is no longer active', () => {
-  // The comment explaining the raise is acceptable; an active 1600 setting is not.
-  // We allow '1600' to appear in comments but not as an active max_tokens value.
-  const activeLimit = aiSrc.match(/max_tokens:\s*1600(?!\s*\/\/)(?!\s*,\s*\/\/)/);
-  assert.ok(!activeLimit, 'max_tokens: 1600 must not be an active setting — it has been raised to 2000');
+  assert.notEqual(ok.body.max_tokens, 1600, 'the request must not use the old 1600 limit');
 });
 
 // ─── Section 2: Prompt word limits ───────────────────────────────────────────
@@ -193,36 +194,35 @@ console.log('\nSection 2: Per-field word limits in prompt');
 
 test('Prompt includes word limit for sectionSummaries (under 20 words)', () => {
   assert.ok(
-    aiSrc.includes('under 20 words'),
+    /sectionSummaries:[^\n]*under 20 words/.test(prompt),
     'Prompt must include "under 20 words" for sectionSummaries to prevent verbose overflow'
   );
 });
 
 test('Prompt includes word limit for discoveries explanation (under 40 words)', () => {
   assert.ok(
-    aiSrc.includes('under 40 words'),
+    /explanation: string \(under 40 words\)/.test(prompt),
     'Prompt must include "under 40 words" for discoveries.explanation'
   );
 });
 
 test('Prompt includes word limit for uxInsights observations (under 25 words)', () => {
   assert.ok(
-    aiSrc.includes('under 25 words'),
+    /finding: string \(under 25 words\), fix: string \(under 25 words\)/.test(prompt),
     'Prompt must include "under 25 words" for uxInsights observation finding/fix'
   );
 });
 
 test('Prompt includes word limit for discoveries action detail (under 25 words)', () => {
-  // The discoveries action detail uses "under 25 words" shared with uxInsights observation
   assert.ok(
-    aiSrc.includes('under 25 words'),
+    /detail: string \(under 25 words\)/.test(prompt),
     'Prompt must include "under 25 words" for discoveries action detail'
   );
 });
 
 test('Prompt mentions token budget constraint', () => {
   assert.ok(
-    aiSrc.includes('token budget') || aiSrc.includes('word limits'),
+    prompt.includes('token budget') || prompt.includes('word limits'),
     'Prompt must reference the word limits as being critical for the token budget'
   );
 });
@@ -268,27 +268,33 @@ test('Verbose output fits within new 2000 max_tokens', () => {
 // ─── Section 4: Truncation guard still present ───────────────────────────────
 console.log('\nSection 4: Truncation guard');
 
-test('Truncation guard still checks stop_reason === max_tokens', () => {
-  assert.ok(
-    aiSrc.includes("stopReason === 'max_tokens'"),
-    "Truncation guard must still be present: if (stopReason === 'max_tokens') { return fallback('truncated') }"
-  );
+test('stop_reason max_tokens returns the truncated fallback', () => {
+  assert.equal(truncated.result.aiSummaryMeta.status, 'fallback');
+  assert.equal(truncated.result.aiSummaryMeta.reason, 'truncated', "stop_reason max_tokens must return fallback('truncated')");
+  assert.ok(truncated.logs.some(l => l.includes('ai_truncated')), 'truncation is logged');
 });
 
-test('Truncation guard precedes JSON.parse (checked in source order)', () => {
-  const truncIdx = aiSrc.indexOf("stopReason === 'max_tokens'");
-  const parseIdx = aiSrc.indexOf('JSON.parse(text)');
-  assert.ok(
-    truncIdx > 0 && parseIdx > 0 && truncIdx < parseIdx,
-    'Truncation guard must appear before JSON.parse to prevent misleading parse errors'
-  );
+test('Truncation guard precedes JSON.parse (a parseable max_tokens reply is still rejected)', () => {
+  // The truncated reply's text is valid JSON: had parsing run first, it would have
+  // been accepted as a completed summary.
+  assert.ok(!truncated.logs.some(l => l.includes('ai_parse_failed') || l.includes('ai_success')), 'truncated text is never parsed');
+  assert.equal(badJson.result.aiSummaryMeta.reason, 'invalid_json', 'a non-truncated parse failure is reported separately');
+  assert.equal(ok.result.aiSummaryMeta.status, 'completed', 'control: an end_turn reply is used');
 });
 
 test("Fallback reason 'truncated' is returned on max_tokens", () => {
-  assert.ok(
-    aiSrc.includes("fallback('truncated')"),
-    "fallback('truncated') must be called when stop_reason is max_tokens"
-  );
+  assert.equal(truncated.result.aiSummaryMeta.reason, 'truncated');
+  assert.notEqual(truncated.result.aiSummary, 'Performance scored 41/100; add a meta description.',
+    'the cut-off model text is not presented as the summary');
+});
+
+test('Cost instrumentation: tokens and estimated cost are logged; the API key never is', () => {
+  const line = ok.logs.find(l => l.includes('[AI Summary] api_success'));
+  assert.ok(line, 'api_success line logged');
+  assert.match(line, /input_tokens=900/);
+  assert.match(line, /output_tokens=300/);
+  assert.match(line, /est_cost_usd_estimate=/);
+  for (const run of [ok, truncated, badJson]) assert.ok(!run.logs.some(l => l.includes('sk-test-fake')), 'API key never logged');
 });
 
 // ─── Summary ─────────────────────────────────────────────────────────────────

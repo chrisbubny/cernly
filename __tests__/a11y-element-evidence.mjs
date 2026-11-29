@@ -1,109 +1,69 @@
 /**
- * Regression test — a11y analyzer must capture element-level evidence
+ * Regression test — the a11y analyzer must capture element-level evidence
  * for images missing alt text, not just the count.
  *
- * Tests the fix for: "Cernly reported 4 images missing alt attributes
- * but couldn't identify which images."
+ * Fix under test: "Cernly reported 4 images missing alt attributes but couldn't
+ * identify which images."
+ *
+ * Runs the PRODUCTION analyzer (lib/analyzers/a11y.js → runA11yCheck) against
+ * fixture HTML; only the network fetch (lib/proxy-fetch.js) is mocked.
+ * (ADR-018; previously an inline copy of the extractor — KI-25.)
  */
-
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
-// ─── Inline the logic under test (avoids Next.js import resolution) ───────────
-// This mirrors the exact filter in lib/analyzers/a11y.js
+let html = '';
+mock.module(new URL('../lib/proxy-fetch.js', import.meta.url).href, {
+  namedExports: { proxyFetch: async () => new Response(html, { status: 200, headers: { 'content-type': 'text/html' } }) },
+});
+const { runA11yCheck } = await import('../lib/analyzers/a11y.js');
 
-const ITEM_CAP = 20; // keep in sync with lib/analyzers/a11y.js
-
-function extractMissingAltItems(html) {
-  const imgs = html.match(/<img[^>]*>/gi) || [];
-  const imgsNoAltTags = imgs.filter(i => !/alt=["'][^"']*["']/.test(i));
-  const imgsNoAlt = imgsNoAltTags.length;
-
-  const imgItems = imgsNoAltTags.slice(0, ITEM_CAP).map(tag => {
-    const srcMatch = tag.match(/src=["']([^"']+)["']/i);
-    const src = srcMatch ? srcMatch[1] : null;
-    if (!src || src.startsWith('data:')) return null;
-    const displaySrc = src.split('?')[0];
-    const filename = displaySrc.split('/').pop() || displaySrc;
-    return { url: src, label: filename };
-  }).filter(Boolean);
-
-  return { imgsNoAlt, imgItems };
+const ITEM_CAP = 20; // documented cap in lib/analyzers/a11y.js
+async function missingAlt(page) {
+  html = page;
+  const res = await runA11yCheck('https://site.test/');
+  return { res, issue: res.issues.find(i => i.checkId === 'images_missing_alt') || null };
 }
 
-// ─── Test 1: images with and without alt — only missing ones captured ─────────
-{
-  const html = `
-    <html>
-      <body>
-        <img src="/hero.jpg" alt="Hero image">
-        <img src="/logo.png">
-        <img src="https://cdn.example.com/banner.webp?v=2" class="banner">
-        <img src="/icons/arrow.svg" alt="">
-        <img src="/product-photo.jpg">
-      </body>
-    </html>
-  `;
+test('only images missing alt are captured, with specific URLs and filename labels', async () => {
+  const { res, issue } = await missingAlt(`
+    <html lang="en"><body>
+      <img src="/hero.jpg" alt="Hero image">
+      <img src="/logo.png">
+      <img src="https://cdn.example.com/banner.webp?v=2" class="banner">
+      <img src="/icons/arrow.svg" alt="">
+      <img src="/product-photo.jpg">
+    </body></html>`);
+  assert.equal(res.checks.imgsNoAlt, 3, 'empty alt="" is intentionally excluded');
+  assert.ok(issue, 'images_missing_alt finding emitted');
+  assert.equal(issue.totalDetected, 3);
+  assert.equal(issue.items.length, 3);
+  const urls = issue.items.map(i => i.url);
+  assert.ok(urls.includes('/logo.png'));
+  assert.ok(urls.includes('https://cdn.example.com/banner.webp?v=2'), 'full URL preserved');
+  assert.ok(urls.includes('/product-photo.jpg'));
+  const labels = issue.items.map(i => i.label);
+  assert.ok(labels.includes('logo.png'));
+  assert.ok(labels.includes('banner.webp'), 'label strips the query string');
+  assert.ok(!urls.includes('/hero.jpg') && !urls.includes('/icons/arrow.svg'), 'images with alt are not listed');
+});
 
-  const { imgsNoAlt, imgItems } = extractMissingAltItems(html);
+test('data: URIs are counted but excluded from items', async () => {
+  const { issue } = await missingAlt('<img src="data:image/png;base64,abc123"><img src="/real-image.jpg">');
+  assert.equal(issue.totalDetected, 2, 'both images counted');
+  assert.equal(issue.items.length, 1);
+  assert.equal(issue.items[0].url, '/real-image.jpg');
+});
 
-  assert.equal(imgsNoAlt, 3, 'Should count 3 images missing alt (empty alt="" is fine)');
-  assert.equal(imgItems.length, 3, 'Should capture 3 item objects');
+test('no images missing alt → no finding', async () => {
+  const { res, issue } = await missingAlt('<img src="/logo.png" alt="Company logo"><img src="/hero.jpg" alt="Hero">');
+  assert.equal(res.checks.imgsNoAlt, 0);
+  assert.equal(issue, null);
+});
 
-  const urls = imgItems.map(i => i.url);
-  assert.ok(urls.includes('/logo.png'), 'Should include /logo.png');
-  assert.ok(urls.includes('https://cdn.example.com/banner.webp?v=2'), 'Should include CDN banner URL');
-  assert.ok(urls.includes('/product-photo.jpg'), 'Should include /product-photo.jpg');
-
-  const labels = imgItems.map(i => i.label);
-  assert.ok(labels.includes('logo.png'), 'Label should be filename without query string');
-  assert.ok(labels.includes('banner.webp'), 'Label should strip query string from CDN URL');
-
-  console.log('✓ Test 1 passed: only images missing alt captured, specific URLs preserved');
-}
-
-// ─── Test 2: data: URIs excluded from items ───────────────────────────────────
-{
-  const html = `
-    <img src="data:image/png;base64,abc123">
-    <img src="/real-image.jpg">
-  `;
-
-  const { imgsNoAlt, imgItems } = extractMissingAltItems(html);
-
-  assert.equal(imgsNoAlt, 2, 'Both images counted as missing alt');
-  assert.equal(imgItems.length, 1, 'data: URI excluded from items');
-  assert.equal(imgItems[0].url, '/real-image.jpg', 'Real URL included');
-
-  console.log('✓ Test 2 passed: data: URIs excluded from items');
-}
-
-// ─── Test 3: no images missing alt — no items ─────────────────────────────────
-{
-  const html = `
-    <img src="/logo.png" alt="Company logo">
-    <img src="/hero.jpg" alt="Hero">
-  `;
-
-  const { imgsNoAlt, imgItems } = extractMissingAltItems(html);
-
-  assert.equal(imgsNoAlt, 0, 'Zero images missing alt');
-  assert.equal(imgItems.length, 0, 'No items when none missing');
-
-  console.log('✓ Test 3 passed: no false positives');
-}
-
-// ─── Test 4: capped at ITEM_CAP items ────────────────────────────────────────
-{
-  const total = ITEM_CAP + 5; // generate more than the cap
-  const imgs = Array.from({ length: total }, (_, i) => `<img src="/img${i}.jpg">`).join('\n');
-  const html = `<html><body>${imgs}</body></html>`;
-
-  const { imgsNoAlt, imgItems } = extractMissingAltItems(html);
-
-  assert.equal(imgsNoAlt, total, `Count all ${total} missing`);
-  assert.equal(imgItems.length, ITEM_CAP, `Items capped at ${ITEM_CAP}`);
-
-  console.log(`✓ Test 4 passed: items capped at ${ITEM_CAP}`);
-}
-
-console.log('\n✅ All a11y element evidence tests passed');
+test(`items are capped at ${ITEM_CAP} while the count stays complete`, async () => {
+  const total = ITEM_CAP + 5;
+  const { issue } = await missingAlt(`<html><body>${Array.from({ length: total }, (_, i) => `<img src="/img${i}.jpg">`).join('\n')}</body></html>`);
+  assert.equal(issue.totalDetected, total);
+  assert.equal(issue.items.length, ITEM_CAP);
+});
