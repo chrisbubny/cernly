@@ -291,15 +291,16 @@ Do not apply speculative fixes in sequence without diagnosing the root cause.
 
 ### `_debug` response field — sanitization requirements
 
-`/api/ask` returns a `_debug` field on error responses: `{ reqId, stage, status?, errorType?, lastErr?, lastStatus? }`.
+`/api/ask` returns a `_debug` field on error responses: `{ reqId, stage, status?, errorType?, lastFailure?, lastStatus? }`.
 
-This field is returned to the browser and visible in DevTools. It must be kept safe:
+This field is returned to the browser and visible in DevTools. Every value is a fixed code (KI-17 fixed, Step 2 PR 1; enforced by `ask-api-resilience` and `ai-log-hygiene`):
 
-- **Never include** in `_debug`: full prompt text, DB error messages, SQL queries, credentials, API keys, auth tokens, raw exception stack traces, or user PII.
-- `lastErr` (set to the last error message string) **does leak internal error detail** today, as does `_debug.error` on `unexpected_error` (KI-17, characterized in `ask-api-resilience`). Review any change that expands what is placed into `lastErr` or `_debug` before shipping.
-- `errorType` comes from the Anthropic error response body (`error.type`) — safe to include.
-- `reqId` is a random identifier — safe to include.
-- `stage` is a hardcoded string constant — safe to include.
+- `reqId` — random identifier. `stage` — hardcoded constant. `status`/`lastStatus` — HTTP status.
+- `errorType` — the provider's `error.type` identifier, passed through `safeErrorType` (anything not a short identifier becomes `unknown`).
+- `lastFailure` — `empty_content` | `status_<n>` | `timeout` | `network_error`.
+- **Never include** in `_debug` (or in `/api/guide-plan`'s `reason`, which is a fixed code too): error messages, provider error bodies, DB errors, SQL, prompt text, model output, credentials, stack traces or PII.
+
+**Logs from AI callers** (`lib/ai-log-safety.js`): status, error type, model, tokens, durations, lengths, stop_reason, block types, error class and system code. Never provider error bodies or messages, model output (including `JSON.parse` error text, which quotes its input), prompt text or keys. Internal (non-provider) exception messages may go to server logs, tagged with `reqId`.
 
 If the `_debug` field ever needs to expose more context for production diagnosis, route that detail to server logs only (tagged with `reqId`) and keep `_debug` minimal.
 

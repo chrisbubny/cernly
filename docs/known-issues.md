@@ -36,10 +36,12 @@ plans can outlive an outage.
 
 ## Security and logging
 
+KI-17 (raw error text in `_debug`) and KI-24 (model output and provider bodies in logs)
+were fixed in Step 2 PR 1 (`fix/ai-error-privacy`); see CLAUDE.md §9.
+
 | ID | P | Issue | Verified by |
 |---|---|---|---|
-| KI-17 | P2 | **New in Phase 0.** `/api/ask` returns raw error text to the browser: `_debug.lastErr` holds the last network/model error message, and `_debug.error` (`unexpected_error`) holds `e.message`. CLAUDE.md §9 forbids exception text in `_debug`. | char. test `ask-api-resilience` |
-| KI-24 | P2 | **New in Phase 0.** AI output is partly logged: `lib/guidance.js` logs the first 200 chars of model output on JSON parse failure, and `runAssessment` logs a `raw_preview`. That conflicts with the standing rule never to log AI responses. | `lib/guidance.js` l.676, `lib/analyzers/ai.js` |
+| KI-30 | P2 | **New in Step 2 PR 1 (not changed — needs approval).** `GET /api/admin/migrate` accepts a **hardcoded secret committed to the repository** (`'cernly-migrate-2024'`) as an alternative to `CRON_SECRET`, runs DDL outside `lib/store.js` (invariant 1) and returns raw DB error messages. The statements are idempotent `ADD COLUMN IF NOT EXISTS`, which limits the impact. Recommended: remove the literal, require `CRON_SECRET`, and treat the old value as exposed. `GET /api/init-db` (env secret only) also returns `err.message` and `err.code` on failure. | `app/api/admin/migrate/route.js` l.15, `app/api/init-db/route.js` l.105 |
 
 ## Product and contract discrepancies
 

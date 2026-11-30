@@ -15,11 +15,14 @@
  * (group rec), which is the documented diagnostic contract.
  *
  * Intended behavior preserved:
- *   A. truncated response → reason `truncated:max_tokens:output=N`, never parsed
+ *   A. truncated response → reason `truncated`, never parsed (output tokens logged)
  *   B. complete response → AI plan
- *   C. empty content → `empty_response:`
+ *   C. empty content → `empty_response`
  *   D. thinking + text → text block parsed
- *   E. max_tokens with no text → `empty_response:` (empty guard fires first)
+ *   E. max_tokens with no text → `empty_response` (empty guard fires first; stop_reason logged)
+ * Reasons are fixed codes since PR 1 (KI-17/KI-24): the previous free-text reasons
+ * (`truncated:max_tokens:output=N`, `empty_response:<detail>`, `json_parse:<message>`)
+ * carried provider and model text; that detail now goes only to server logs.
  *   F. guard order: truncation is reported as truncation, not json_parse
  *   G. a truncated fragment is never cached as an AI plan
  *
@@ -30,7 +33,7 @@
 import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-let nextResponse, saved, warnings;
+let nextResponse, saved, warnings, errors;
 mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'u1' }) } });
 mock.module(new URL('../lib/report-access.js', import.meta.url).href, { namedExports: {
   authorizeReport: async () => ({ report: { id: 9, slug: 's', url: 'https://site.test/', userId: 'u1', seoData: null } }),
@@ -65,9 +68,9 @@ const findingRec = all.find(r => r.fingerprint === 'lh:lcp-breakdown-insight');
 
 beforeEach(() => {
   process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
-  saved = []; warnings = [];
+  saved = []; warnings = []; errors = [];
   mock.method(console, 'warn', (...a) => warnings.push(a.join(' ')));
-  mock.method(console, 'error', () => {}); mock.method(console, 'info', () => {}); mock.method(console, 'log', () => {});
+  mock.method(console, 'error', (...a) => errors.push(a.join(' '))); mock.method(console, 'info', () => {}); mock.method(console, 'log', () => {});
   global.fetch = async () => nextResponse();
 });
 const gen = rec => generateGuidancePlan(rec, 'site.test', 'owner', null, null, 'https://site.test/');
@@ -82,10 +85,11 @@ test('A. truncated response → truncated:max_tokens reason, never parsed', asyn
   nextResponse = () => reply(FULL_JSON.slice(0, 180), 'max_tokens', 2500);
   const bare = await gen(findingRec);
   assert.equal(bare.fallback, true);
-  assert.equal(bare.reason, 'truncated:max_tokens:output=2500');
+  assert.equal(bare.reason, 'truncated');
+  assert.ok(errors.some(e => /stop_reason: max_tokens \| output_tokens: 2500/.test(e)), 'output tokens logged');
   const plan = await gen(groupRec);
   assert.equal(plan.planSource, 'static', 'group rec falls back to its static template');
-  assert.match(staticReason(), /^truncated:max_tokens:output=2500/);
+  assert.equal(staticReason(), 'truncated');
 });
 
 test('B. complete response → AI plan', async () => {
@@ -98,7 +102,7 @@ test('B. complete response → AI plan', async () => {
 test('C. empty content → empty_response', async () => {
   nextResponse = () => reply(null);
   const bare = await gen(findingRec);
-  assert.match(bare.reason, /^empty_response:/);
+  assert.equal(bare.reason, 'empty_response');
 });
 
 test('D. thinking block before text → text parsed', async () => {
@@ -111,16 +115,17 @@ test('D. thinking block before text → text parsed', async () => {
 test('E. max_tokens with no text → empty_response guard fires first', async () => {
   nextResponse = () => reply(null, 'max_tokens', 4096, [{ type: 'thinking', thinking: '…' }]);
   const bare = await gen(findingRec);
-  assert.match(bare.reason, /^empty_response:stop_reason=max_tokens/);
+  assert.equal(bare.reason, 'empty_response');
+  assert.ok(errors.some(e => e.includes('empty response from API') && e.includes('stop_reason=max_tokens')), 'stop_reason logged');
 });
 
 test('F. guard order: a truncated fragment is reported as truncation, not json_parse', async () => {
   nextResponse = () => reply(FULL_JSON.slice(0, 180), 'max_tokens', 2500);
   const bare = await gen(findingRec);
-  assert.ok(!bare.reason.startsWith('json_parse:'), `got ${bare.reason}`);
+  assert.equal(bare.reason, 'truncated', `got ${bare.reason}`);
   // Control: the same fragment with end_turn IS a parse failure — the test discriminates.
   nextResponse = () => reply(FULL_JSON.slice(0, 180), 'end_turn', 2500);
-  assert.match((await gen(findingRec)).reason, /^json_parse:/);
+  assert.equal((await gen(findingRec)).reason, 'json_parse');
 });
 
 const callRoute = rec => route.POST(new Request('https://x/api/guide-plan', { method: 'POST', headers: { 'content-type': 'application/json' },

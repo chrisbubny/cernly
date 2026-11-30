@@ -36,7 +36,7 @@ async function toFixStep(page, persona = 'CMS administrator') {
 }
 
 test('reproduces the reported state: LCP breakdown at Fix shows no instructions and redirects to Ask', async ({ page }) => {
-  const { calls } = await openReport(page, { guidePlan: bareFallback('api_529:Overloaded') });
+  const { calls } = await openReport(page, { guidePlan: bareFallback('api_529') });
   const drawer = await toFixStep(page);
   await expect(drawer.getByText(/Detailed guidance is not yet available for this finding/)).toBeVisible();
   await expect(drawer.getByText(/The scan did not capture specific actions for this finding/)).toBeVisible();
@@ -154,7 +154,7 @@ async function openActionPlanCard(page, title) {
 }
 
 test('reproduces the reported path: Action plan → LCP breakdown → Guide me through this fix → Fix', async ({ page }) => {
-  await openReport(page, { guidePlan: bareFallback('api_529:Overloaded') });
+  await openReport(page, { guidePlan: bareFallback('api_529') });
   const card = await openActionPlanCard(page, 'LCP breakdown');
   await expect(card.getByText('Explain this in simpler terms')).toBeVisible();   // chips visible behind the drawer in the report
   await card.getByRole('button', { name: /Guide me through this fix/ }).click();

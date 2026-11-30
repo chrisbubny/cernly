@@ -1,6 +1,7 @@
 # Step 2 — AI reliability and privacy: implementation plan
 
-Status: **plan for owner review. Nothing here is implemented.** Written 2026-11-29 after
+Status: **approved 2026-11-29.** PR 1 (§2) implemented on `fix/ai-error-privacy`; PR 2 and PR 3 follow.
+Original plan text below; implementation notes are added per PR. Written 2026-11-29 after
 Step 1. Covers KI-16, KI-17, KI-18 and KI-24 (`docs/known-issues.md`), under decision D6
 and the architectural requirements of 2026-11-29. D7 (live diagnostics) is still pending
 and affects only the cooldown values in §1.4.
@@ -164,6 +165,13 @@ model output.
 | `app/api/ask/route.js` non-200 | `body=${errBody.slice(0, 300)}` | status, `errorType` |
 | `lib/analyzers/ai.js` assessment API error | `errText.slice(0, 300)` | status, `errorType` |
 | `lib/analyzers/vision.js` | raw output (400 chars), parsed annotations (200), provider body (300) | status, `errorType`, lengths, annotation count |
+
+**Implemented (PR 1):** `lib/ai-log-safety.js` (`safeErrorType`, `safeErrorSummary`); the sites
+above plus three found during implementation — the assessment validation reason (two
+rules quote model output), Microlink's JSON parse error (quotes its body) and the
+recommendation enrichment `raw_preview`. Guidance fallback reasons are now fixed codes
+(`api_<status>`, `timeout`, `network_error`, `empty_response`, `truncated`, `json_parse`,
+`validation`, `no_api_key`). HTTP statuses are unchanged in PR 1 (D8 is PR 3).
 
 A log-hygiene test runs each AI caller through every failure path with a sentinel string
 in the model output and the provider error body, and asserts the sentinel never reaches

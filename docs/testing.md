@@ -38,8 +38,8 @@ is broken or fixed. The decision behind it is ADR-018.
 `npm test` does not run browser tests. Its summary ends with a `NOT RUN here: N browser spec
 files` line on every run, so a node-only pass is never mistaken for full coverage.
 
-**Baseline (2026-11-29, D2 branch):**
-- `npm test`: 63 files · 63 pass · 0 known fail · 0 new fail · 0 unexpected pass · Node 22.23.4
+**Baseline (2026-11-29, PR 1 branch):**
+- `npm test`: 64 files · 64 pass · 0 known fail · 0 new fail · 0 unexpected pass · Node 22.23.4
 - `npm run test:browser`: 33 tests · 33 passed · 0 failed · 0 skipped · Playwright 1.63.0 / Chromium
 
 ## Rules for tests
@@ -126,7 +126,7 @@ style *is* the state (the tab bar marks the active tab only by `font-weight: 800
 | Scan / analyzers | `phase1-scan-route`, `phase1-coverage`, `insight-evidence-extraction`, `capture-desktop`, `a11y-element-evidence`, `lib/__tests__/scoring`, `lib/__tests__/stage0–5`, `regressions` (source reads: KI-28), `implementation-pass1` (Lighthouse failure logging) |
 | Findings / recommendations / Action Plan | `finding-rec-architecture`, `group-key-regression`, `fixcard-rec-matching`, `action-plan-category-pills`, `enrichment-evidence-regression`, `action-plan-dedup`, `lib/__tests__/recommendations`, `items-persistence`, `lib/__tests__/milestone1` (incl. KI-27) · browser: `report-ui` |
 | Guided Fix / guidance | `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `work-items-progress-contract` (KI-26), `investigations/lcp-breakdown-repro` (characterization) · browser: `guided-fix` |
-| Ask | `ask-api-resilience`, `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (quota, KI-18) · browser: `guided-fix`, `report-ui` (drawer) |
+| Ask | `ask-api-resilience` (incl. KI-17 `_debug` contract), `ai-log-hygiene` (all AI callers: no model output, provider text or key in logs/returns), `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (quota, KI-18) · browser: `guided-fix`, `report-ui` (drawer) |
 | Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits) · browser: `report-ui` (verification banner) |
 | Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection`, `ai-summary-token-budget`, `coverage-copy` (D2), `lib/__tests__/stage2` · PDF: `pdf-render-parity` · browser: `report-ui` (Coverage limitations) |
 | PDF | `pdf-phase1`, `pdf-phase3-fixes`, `pdf-render-parity`, `pdf-route-evidence` |
