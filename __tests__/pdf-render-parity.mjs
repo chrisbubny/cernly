@@ -159,12 +159,14 @@ async function pages(report) {
   assert.doesNotMatch(none, /Disable TLS 1\.0 and TLS 1\.1/, 'stored recommendation actions not printed');
   assert.doesNotMatch(none, /prioritized recommendation/, 'no task count');
   assert.doesNotMatch(none, /Recommended Next Steps/, 'no next-step sequence');
+  assert.doesNotMatch(none, /Action Plan #\d/, 'findings carry no references to unprinted Action Plan tasks');
 
   const partial = (await pages({ ...base, auditStatuses: statuses(['performance', 'seo', 'accessibility']), scores: scoresOf(['performance', 'seo', 'accessibility']) })).join(' ');
   assert.doesNotMatch(partial, /ACTION PLAN UNAVAILABLE/i);
   assert.match(partial, /Disable TLS 1\.0 and TLS 1\.1/, 'partial scan keeps its recommendations');
   assert.match(partial, /prioritized recommendation/);
   assert.match(partial, /Recommended Next Steps/);
+  assert.match(partial, /Action Plan #\d/, 'partial scan keeps findings → Action Plan cross-references');
 
   const legacy = (await pages({ ...base, auditStatuses: undefined })).join(' ');
   assert.doesNotMatch(legacy, /ACTION PLAN UNAVAILABLE/i, 'older report without statuses is not treated as nothing assessed');
