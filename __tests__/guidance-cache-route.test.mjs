@@ -452,3 +452,29 @@ test('ownership: each request claims with its own random token', async () => {
   assert.notEqual(claimTokens[0], claimTokens[1]);
   assert.ok(claimTokens.every(t => /^[0-9a-f-]{36}$/.test(t)), 'UUIDs');
 });
+
+// ── Found in visual QA: static fallback crashed on recommendations with evidence: null ──
+test('AI outage on a template rec with evidence: null → standard guidance (not a 500), placeholders stated as not measured', async () => {
+  const seoRec = buildBaseRecommendations(assignIssueFingerprintIds([
+    { source: 'seo', checkId: 'meta_desc_missing', area: 'SEO', severity: 'critical', message: 'Meta description is missing' }]), {})
+    .find(r => r.fingerprint === 'seo-meta');
+  assert.ok(seoRec, 'production code builds the seo-meta rec');
+  assert.equal(seoRec.evidence ?? null, null, 'and it carries no evidence object');
+  recs.push(seoRec);
+  try {
+    model = MODEL.overload;
+    const res = await route.POST(new Request('https://x/api/guide-plan', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ recFingerprint: 'seo-meta', reportId: 's', persona: 'owner' }) }));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.plan.planSource, 'static');
+    assert.ok(body.plan.steps.length > 0);
+    assert.match(JSON.stringify(body.plan), /\[not measured in this scan\]/);
+    // the DB-failure path uses the same builder
+    fault.claimGuidanceGeneration = new Error('down');
+    const res2 = await route.POST(new Request('https://x/api/guide-plan', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ recFingerprint: 'seo-meta', reportId: 's', persona: 'developer' }) }));
+    assert.equal(res2.status, 200);
+    assert.equal((await res2.json()).reasonCode, 'transient:cache_unavailable');
+  } finally { recs.pop(); }
+});
