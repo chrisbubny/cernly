@@ -1,4 +1,6 @@
--- Cernly database schema
+-- Cernly database schema (historical baseline).
+-- Not applied by anything. The authoritative baseline is migration
+-- 000_baseline_schema in scripts/migrate.js: run `npm run migrate`.
 
 CREATE TABLE IF NOT EXISTS reports (
   id           SERIAL PRIMARY KEY,

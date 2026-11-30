@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { isValidAiEntry, COOLDOWN_BASE_MS, RETRY_FLOOR_MS } from '../lib/guidance-cache.js';
 
 const T0 = Date.parse('2026-11-29T12:00:00Z');
-let row, aiCalls, model, writes, refusedWrites, leaseHeldElsewhere, report, fault, calls, logs;
+let row, aiCalls, model, writes, refusedWrites, leaseHeldElsewhere, report, fault, calls, logs, claimTokens;
 // fault[name] = Error → that store function throws it (a DB failure); calls[name] counts calls.
 const io = name => { calls[name] = (calls[name] || 0) + 1; if (fault[name]) throw fault[name]; };
 
@@ -22,9 +22,12 @@ mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   ensureGuidanceColumns: async () => {},
   getRecommendationsByReport: async () => { io('getRecommendationsByReport'); return structuredClone(recs); },
   getGuidancePlan: async () => { io('getGuidancePlan'); return row === null ? null : { plan: structuredClone(row.map) }; },
-  setGuidancePlanEntry: async (_fp, _u, _r, key, entry, { planFingerprint, protectAi }) => {
+  // Same ownership contract as lib/store.js (exercised on real PostgreSQL in
+  // guidance-cache-db): writes and releases need the current lease token.
+  setGuidancePlanEntry: async (_fp, _u, _r, key, entry, { planFingerprint, protectAi, leaseToken }) => {
     io('setGuidancePlanEntry');
     if (row === null) return false;
+    if (!leaseToken || row.leases[key]?.token !== leaseToken) { refusedWrites++; return false; }
     const cur = row.map[key];
     if (protectAi && cur?.planFingerprint === planFingerprint && isValidAiEntry(cur)) { refusedWrites++; return false; }
     const next = {};
@@ -36,15 +39,22 @@ mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
     return true;
   },
   // Same tri-state contract as lib/store.js claimGuidanceGeneration (DB errors throw).
-  claimGuidanceGeneration: async (_fp, _u, _r, key, until) => {
+  claimGuidanceGeneration: async (_fp, _u, _r, key, until, token) => {
     io('claimGuidanceGeneration');
+    if (!token) throw new Error('ownership token required');
     if (row === null) return 'no_row';
     if (leaseHeldElsewhere) return 'held';
-    if (row.leases[key] && Date.parse(row.leases[key]) > Date.now()) return 'held';
-    row.leases[key] = until;
+    if (row.leases[key] && Date.parse(row.leases[key].until) > Date.now()) return 'held';
+    row.leases[key] = { until, token };
+    claimTokens.push(token);
     return 'claimed';
   },
-  releaseGuidanceGeneration: async (_fp, _u, _r, key) => { io('releaseGuidanceGeneration'); if (row) delete row.leases[key]; },
+  releaseGuidanceGeneration: async (_fp, _u, _r, key, token) => {
+    io('releaseGuidanceGeneration');
+    if (!row || !token || row.leases[key]?.token !== token) return false;
+    delete row.leases[key];
+    return true;
+  },
 } });
 
 const { buildBaseRecommendations } = await import('../lib/recommendations.js');
@@ -73,7 +83,7 @@ beforeEach(() => {
   process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
   report = { id: 9, slug: 's', url: 'https://site.test/', userId: 'u1', seoData: null };
   row = { map: {}, leases: {} };
-  aiCalls = 0; writes = []; refusedWrites = 0; leaseHeldElsewhere = false; fault = {}; calls = {}; logs = [];
+  aiCalls = 0; writes = []; refusedWrites = 0; leaseHeldElsewhere = false; fault = {}; calls = {}; logs = []; claimTokens = [];
   model = MODEL.ok;
   for (const m of ['info', 'warn', 'error', 'log']) mock.method(console, m, (...a) => logs.push(a.join(' ')));
   globalThis.fetch = async () => { aiCalls++; return model(); };
@@ -417,4 +427,28 @@ test('three server instances × concurrent opens share one lease → exactly one
       body: JSON.stringify({ recFingerprint: rec.fingerprint, reportId: 's', persona: 'owner' }) })).then(x => x.json()))));
   assert.equal(aiCalls, 1, 'one generation across instances');
   assert.ok(bodies.every(b => b.plan.planSource === 'ai'), 'waiters were served the generated plan');
+});
+
+test('ownership: lease taken over during a slow generation → this request writes nothing and leaves the new lease alone', async () => {
+  // A's lease expires while the model is slow; B claims. A's write and release must
+  // both be refused by the store; A still serves its plan (uncached).
+  const takeover = 'token-of-request-B';
+  model = async () => {
+    const key = Object.keys(row.leases)[0];
+    row.leases[key] = { until: new Date(Date.now() + 30_000).toISOString(), token: takeover };   // B took over
+    return MODEL.ok();
+  };
+  const body = await open();
+  assert.equal(body.plan.planSource, 'ai', 'A still answers with its plan');
+  assert.equal(writes.length, 0, "A's cache write was refused");
+  assert.equal(refusedWrites, 1);
+  assert.equal(calls.releaseGuidanceGeneration, 1, 'A attempted to release its own lease…');
+  assert.deepEqual(Object.values(row.leases).map(l => l.token), [takeover], "…and B's lease is intact");
+});
+
+test('ownership: each request claims with its own random token', async () => {
+  await Promise.all([open({ persona: 'owner' }), open({ persona: 'developer' })]);
+  assert.equal(claimTokens.length, 2);
+  assert.notEqual(claimTokens[0], claimTokens[1]);
+  assert.ok(claimTokens.every(t => /^[0-9a-f-]{36}$/.test(t)), 'UUIDs');
 });

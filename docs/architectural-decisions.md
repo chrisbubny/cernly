@@ -226,7 +226,9 @@ Step 2 PR 2, 2026-11-29 (KI-16; owner decision D9). Amends ADR-006.
   Generation is deduplicated in-process and across instances (row lease). A failed DB
   operation (cache read, lease claim) or a lease still held after the wait is never permission
   to generate: the standard plan is served uncached with no AI call (review amendment,
-  2026-11-30). Cache identity
+  2026-11-30). Lease ownership is a per-request token checked atomically in the
+  release and write statements, so an expired holder cannot release or write through a
+  lease another request took over (second amendment, 2026-11-30). Cache identity
   (`personaKey`, `planFingerprint`) is unchanged, so existing plans stay valid; legacy
   static entries get one controlled retry and keep their content if it fails.
 - **Why:** a 30-second outage previously pinned standard guidance until the rec changed.

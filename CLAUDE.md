@@ -75,7 +75,7 @@ BYPASS_SCAN_LIMIT=true       # Skips monthly scan enforcement — dev/test only 
 
 **Technology:** PostgreSQL, accessed via the `pg` package. Connection string: `DATABASE_URL`.
 
-**Schema baseline** (`db/schema.sql`): defines `reports` and `subscriptions` tables.
+**Schema baseline:** migration `000_baseline_schema` in `scripts/migrate.js` (`db/schema.sql` is historical and applied by nothing).
 
 **All database access lives in `lib/store.js`** (37 KB). All DB-touching code should go through its exported functions — never raw SQL outside that file.
 
@@ -99,6 +99,7 @@ ensureGuidanceColumns()
 `scripts/migrate.js` — custom migration runner. Tracks applied migrations in a `schema_migrations` table.
 
 **Current migrations:**
+- `000_baseline_schema` — everything `db/schema.sql`, the removed `/api/init-db` and the runtime `ensure*()` functions create; the runner alone initialises a fresh database (no-op on existing ones)
 - `001_add_site_type_ux_columns` — adds `site_type`, `ux_score`, `ux_insights`; backfills from old JSONB
 - `002_create_ask_usage` — creates `ask_usage (user_id, month, ask_count)` table for Ask Cernly quota; uses `CREATE TABLE IF NOT EXISTS` so it is safe to run even if the table was previously created by runtime code
 - `003_add_rec_type_column` — `recommendations.rec_type` (`'group' | 'finding'`, default `'group'`). Required by `saveRecommendations`; nothing adds it at runtime
@@ -132,7 +133,7 @@ There is no `.do/app.yaml` pre-deploy hook, no `prestart` npm hook, and DigitalO
 
 **Never assume a committed migration has been applied to production.** Always verify via `schema_migrations` after running.
 
-**No HTTP migration endpoints.** Schema changes go through `npm run migrate` only. The former `GET /api/admin/migrate` route (hardcoded secret in a public repository, DDL over HTTP) was removed (KI-30); `__tests__/admin-migrate-removed.test.mjs` guards against its return and against literal secrets in API routes. `app/api/init-db` is still an env-secret-protected HTTP DDL endpoint — see KI-34.
+**No HTTP schema endpoints.** Schema changes go through `npm run migrate` only. `GET /api/admin/migrate` (hardcoded secret in a public repository, KI-30) and `GET /api/init-db` (query-string secret, raw DB errors, KI-34) were removed. The runner sets `lock_timeout = 5s` and verifies the final schema (`REQUIRED_SCHEMA`). Guards: `__tests__/http-migration-endpoints-removed.test.mjs`; real PostgreSQL fresh/upgrade test: `__tests__/migrate-db.mjs`. Production order and exact steps: [docs/runbooks/production-migrations.md](docs/runbooks/production-migrations.md) — additive migrations run **before** the deploy.
 
 ### Key tables and columns
 
@@ -252,10 +253,11 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 1. Run `npm run lint` and `npm run build`.
 2. Run `npm test` (or `npm test -- <filter>` while iterating; the full run before completion) and report its summary line.
 3. Run `npm run test:browser` (required; §8) and report its summary line. `npm run test:all` runs both.
-4. Verify affected API contracts.
-5. Verify the user journey in a running application when environment permits.
-6. Confirm deployment status if access exists.
-7. Explicitly identify anything that could not be verified.
+4. **Persistence, quota, caching, concurrency or schema changes:** run `npm test -- --with-db` on a local PostgreSQL, report its summary line, and add a database-backed regression test (docs/testing.md, Database-backed tests). Required before review.
+5. Verify affected API contracts.
+6. Verify the user journey in a running application when environment permits.
+7. Confirm deployment status if access exists.
+8. Explicitly identify anything that could not be verified.
 
 **A passing unit test, successful build, or clean commit does NOT establish that a feature works in production.**
 
@@ -270,6 +272,7 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 - **Never weaken a test to make it pass.** Register superseded assertions with a diagnosis; fix fixtures only when they contradict an external contract.
 - Mocked passes do not establish live AI behavior (`npm run test:guidance-live`) or production state.
 - **Browser tests:** `npm run test:browser` (Playwright, `__tests__/browser/`) renders the production `ReportClient`/`GuidedFix` with `/api/*` answered from fixtures. It is required: it fails if the browser is unavailable or any test is skipped. `npm test` does not run it and says so in its summary. It does not cover server routes, auth, the DB or live AI.
+- **Database-backed tests** (`npm test -- --with-db`, local PostgreSQL only) are a release requirement for persistence, quota, caching, concurrency and schema changes (§7).
 - Do not claim tests passed unless they were executed; report the harness summary line.
 
 **Browser-covered (fixtures, not production):** Action Plan chip → rec-level Ask context (`recFingerprint`, no `findingFingerprintId` — ADR-008; finding-level scope applies to the Guided Fix inline Ask opened from a Findings row); Guided Fix initialization per persona; availability states and the Verify gating defect (KI-4); progress save/restore across reopen, refresh and a new session (KI-26 fixed); Ask failures and Retry (D8); verification banner; Ask drawer.
