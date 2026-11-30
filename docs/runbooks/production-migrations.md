@@ -42,51 +42,116 @@ General rule for later releases: additive, backward-compatible migrations run
 (drop, rename, new NOT NULL without default) needs an expand → deploy → contract
 sequence across two releases, and a decision record.
 
-## Steps (no credentials are printed or stored)
+## Security release #11 — production runbook
 
-Run from a checkout of the release branch, in a shell that will not keep history
-of the secret:
+Every phase ends at a **gate**: the owner confirms before the next phase starts. No
+credential is printed, pasted into a ticket or committed. Nothing in this runbook
+touches the stabilization stack (#12, #6–#10).
+
+### Phase 0 — Preconditions (owner, read-only)
+
+- [ ] DO App Platform → app → Settings: note the **deploy source and trigger** (branch,
+      auto-deploy on push: yes/no). This decides whether step 3 deploys by itself.
+- [ ] DO → Databases → the cluster: confirm a **recent backup / point-in-time recovery**
+      window exists. Nothing here should need it; check before any production DDL.
+- [ ] DO → app → Settings → Environment: note **whether** `CRON_SECRET` and
+      `INIT_DB_SECRET` are set (do not reveal values). Both are unused after #11.
+- [ ] A local checkout of `security/remove-admin-migrate` at `509a5cc` or later, then
+      `npm ci`.
+- [ ] A low-traffic window. The runner holds brief locks and gives up after 5 s.
+
+**Gate 0:** the owner confirms the preconditions.
+
+### Phase 1 — Read-only pre-check
 
 ```bash
-# 1. Load the connection string without echoing it or writing it to history.
-#    Copy DATABASE_URL from DO App Platform → Settings → Environment Variables.
+# Load the connection string without echoing it or writing it to shell history.
+# Copy DATABASE_URL from DO App Platform → Settings → Environment Variables.
 read -rs DATABASE_URL && export DATABASE_URL
-# The runner targets database "defaultdb", schema "app" (same as lib/store.js).
+# The runner, like lib/store.js, targets database "defaultdb", schema "app". If the URL
+# names another database (for example a connection pool), point psql at defaultdb.
 
-# 2. Read-only pre-check: what is recorded, and are the columns 005 owns there?
 psql "$DATABASE_URL" -Atc "SELECT name FROM app.schema_migrations ORDER BY name"
 psql "$DATABASE_URL" -Atc "SELECT table_name||'.'||column_name FROM information_schema.columns
   WHERE table_schema='app' AND (table_name,column_name) IN
   (('reports','ai_insights'),('reports','ux_annotations'),('recommendations','rec_type'))
   UNION ALL SELECT 'site_preferences:'||(to_regclass('app.site_preferences') IS NOT NULL)"
+```
 
-# 3. Apply. Expected: 000 (and 005) "done", others "already applied" — plus 003/004
-#    if step 2 showed them missing — then "All migrations applied; schema verified."
-#    On a lock-timeout error, wait and rerun; nothing half-applied is recorded.
+Expected: 001–004 listed (003/004 may be missing; the runner adds them), the three columns
+present and `site_preferences:true`. Anything else: stop and share the output (it contains
+no credentials).
+
+**Gate 1:** the owner reviews the pre-check output.
+
+### Phase 2 — Migrate (before any code changes)
+
+```bash
 npm run migrate
+```
 
-# 4. Confirm what was recorded.
+Expected: `000_baseline_schema` and `005_add_report_insight_columns` "done" (plus 003/004
+if Phase 1 showed them missing), the others "already applied", then
+`All migrations applied; schema verified.` On a lock-timeout error: wait, then rerun. Each
+migration is its own transaction, so nothing half-applied is recorded.
+
+```bash
 psql "$DATABASE_URL" -Atc "SELECT name, run_at FROM app.schema_migrations ORDER BY name"
 unset DATABASE_URL
 ```
 
-5. Deploy the release build (DigitalOcean deploys from `main` — **unverified**,
-   confirm in DO → Activity), and wait for the deployment to become active.
-6. Probe the removed endpoints. These requests carry no secret and run no SQL:
-   ```bash
-   for p in /api/admin/migrate /api/init-db; do
-     printf '%s ' "$p"; curl -s -o /dev/null -w '%{http_code}\n' "https://cernly.ai$p"; done
-   ```
-   Expected: `404` for both. A `401` means the old build is still serving.
-7. Smoke-check: sign in, open an existing report, open Guided Fix, ask one Ask
-   Cernly question, run one scan. Check DO Runtime Logs for errors.
-8. Outside the repository:
-   - Treat the hardcoded KI-30 value as compromised. If `CRON_SECRET` ever held the
-     same value, or the value is used anywhere else, rotate it.
-   - Delete the `INIT_DB_SECRET` environment variable (no longer read), and rotate
-     it wherever else it is used.
-   - Review access logs since 2026-10-26 for requests to `/api/admin/migrate` and
-     `/api/init-db` (any status).
+The running (old) build is unaffected: these migrations change nothing on a database that
+already has the columns. **Gate 2:** the owner confirms six rows (000–005).
+
+### Phase 3 — Merge #11
+
+1. Mark #11 **Ready for review**, then merge it with **Create a merge commit**. Squash or
+   rebase would rewrite commits the stabilization branches already contain.
+2. Do not merge anything else in this window.
+
+**Gate 3:** merge done. If auto-deploy is on, Phase 4 starts by itself.
+
+### Phase 4 — Deploy
+
+- DO → app → Activity: a deployment for the #11 merge commit builds and becomes **Active**.
+  If auto-deploy is off, deploy that commit manually.
+- Build log: `npm run build` succeeds with no `api/admin` and no `api/init-db` routes.
+
+**Gate 4:** the deployment is active.
+
+### Phase 5 — Verify in production
+
+```bash
+for p in /api/admin/migrate /api/init-db; do
+  printf '%s ' "$p"; curl -s -o /dev/null -w '%{http_code}\n' "https://cernly.ai$p"; done
+```
+
+- [ ] Both return `404`. (`401` means the old build is still serving.) These requests
+      carry no secret and run no SQL.
+- [ ] Sign in, open an existing report: scores, findings and Action Plan render.
+- [ ] Open Guided Fix on one recommendation and ask one Ask Cernly question.
+- [ ] Run one new scan to completion. This writes `ai_insights` and `ux_annotations`.
+- [ ] DO Runtime Logs: no new errors around the deploy.
+
+**Gate 5:** the owner marks the security release **verified in production**.
+
+### Phase 6 — Credential hygiene (owner, outside the repository)
+
+- [ ] Treat the KI-30 value as compromised: it stays in public git history. Rotate
+      `CRON_SECRET` if it ever held that value, and anything else that reused it.
+- [ ] Delete `INIT_DB_SECRET` (no longer read) and rotate it wherever it was reused.
+- [ ] Review access logs since 2026-10-26 for `/api/admin/migrate` and `/api/init-db`
+      (any status, any caller).
+
+### Rollback
+
+- **Code:** redeploy the previous deployment from DO → Activity, or revert the #11 merge
+  commit. The schema needs no rollback: old code is compatible with it.
+- **Schema:** nothing to undo. Every statement was `IF NOT EXISTS` and is recorded only
+  when its transaction committed. Never drop the 000/005 rows or columns: the app writes
+  `ai_insights` and `ux_annotations`.
+- If the probes return `401` after a rollback, the old endpoints are live again. Redeploy
+  #11 as soon as possible, and keep the Phase 6 rotations in place regardless.
 
 ## Fresh environment (staging, disaster recovery)
 
