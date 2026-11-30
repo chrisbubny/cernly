@@ -51,6 +51,13 @@ returned) was fixed in the same PR by removing the endpoint. Migration
 initialises a fresh database (production order and steps:
 `docs/runbooks/production-migrations.md`).
 
+KI-35 (found in release visual QA, 2026-11-30; pre-existing on `main`): the standard-guidance
+builder crashed when a recommendation's `evidence` was `null` (`sub()` in
+`lib/static-guidance.js` defaulted only `undefined`), so an AI outage on e.g. `seo-meta`
+produced a 500 instead of standard guidance. Fixed in Step 2 PR 2: placeholders read
+"[not measured in this scan]". Guarded by `guidance-cache-route` (AI outage and DB-failure
+paths on a production-built rec with `evidence: null`).
+
 ## Product and contract discrepancies
 
 | ID | P | Issue | Verified by |
