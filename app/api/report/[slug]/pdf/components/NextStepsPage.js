@@ -19,6 +19,7 @@ import React from 'react';
 import { Page, View, Text } from '@react-pdf/renderer';
 import { S, COLORS, sevColor, sevLabel } from './styles.js';
 import { buildPriorityTasks, getImpact } from '../../../../../../lib/priority-tasks.js';
+import { noCategoryCompleted } from '../../../../../../lib/coverage-copy.js';
 
 function getDomain(url) {
   try { return new URL(url).hostname; } catch { return url || ''; }
@@ -132,6 +133,10 @@ function NextStep({ step, num }) {
 export default function NextStepsPage({ report, pageSize }) {
   const { issues = [], recommendations = [], url } = report;
   const domain = getDomain(url);
+
+  // Nothing assessed: no next steps can be derived from scan data (the Action Plan
+  // page states this and points to a new scan).
+  if (noCategoryCompleted(report.auditStatuses)) return null;
 
   const tasks = buildPriorityTasks(issues, recommendations);
   if (tasks.length === 0) return null;
