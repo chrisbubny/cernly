@@ -37,9 +37,17 @@ cooldown (ADR-024), so a past outage no longer pins standard guidance.
 KI-17 (raw error text in `_debug`) and KI-24 (model output and provider bodies in logs)
 were fixed in Step 2 PR 1 (`fix/ai-error-privacy`); see CLAUDE.md §9.
 
+KI-30 (public `GET /api/admin/migrate` accepting a secret committed to this public
+repository) was fixed by removing the endpoint — security PR #11
+(`security/remove-admin-migrate`, merged into this stack's base). Schema changes go
+through `npm run migrate` only; migration 005 now owns the two columns the endpoint
+used to add. The old value remains in git history and must be treated as exposed:
+rotation and log review are outside the repository (see PR #11). Guarded by
+`admin-migrate-removed`.
+
 | ID | P | Issue | Verified by |
 |---|---|---|---|
-| KI-30 | P2 | **New in Step 2 PR 1 (not changed — needs approval).** `GET /api/admin/migrate` accepts a **hardcoded secret committed to the repository** (`'cernly-migrate-2024'`) as an alternative to `CRON_SECRET`, runs DDL outside `lib/store.js` (invariant 1) and returns raw DB error messages. The statements are idempotent `ADD COLUMN IF NOT EXISTS`, which limits the impact. Recommended: remove the literal, require `CRON_SECRET`, and treat the old value as exposed. `GET /api/init-db` (env secret only) also returns `err.message` and `err.code` on failure. | `app/api/admin/migrate/route.js` l.15, `app/api/init-db/route.js` l.105 |
+| KI-34 | P2 | `GET /api/init-db` is an HTTP DDL endpoint (`CREATE TABLE`/`ALTER TABLE`) protected only by `INIT_DB_SECRET` passed in the query string (so it reaches access logs), and on failure returns raw `err.message` and `err.code` to the caller. No hardcoded secret. Not changed by the KI-30 fix (narrow scope) — recommended follow-up: remove it in favour of `npm run migrate`, or at minimum move the secret to a header and return a fixed error code. | `app/api/init-db/route.js` l.9–12, l.105 |
 
 ## Product and contract discrepancies
 

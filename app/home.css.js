@@ -82,11 +82,8 @@ button { cursor: pointer }
 /* Hero */
 .hero-outer { padding: 16px 16px 0 }
 .hero { position: relative; border-radius: 26px; padding: 124px 24px 0; overflow: hidden;
-  background: linear-gradient(460deg, #6d31f4, #28a8d0) }
-.orb { position: absolute; border-radius: 50%; filter: blur(10px); pointer-events: none }
-.orb.a { width: 640px; height: 640px; left: -200px; top: -180px; background: radial-gradient(circle, rgba(124,92,255,.55), transparent 65%); animation: driftA 14s ease-in-out infinite }
-.orb.b { width: 700px; height: 700px; right: -220px; top: 60px; background: radial-gradient(circle, rgba(46,86,235,.6), transparent 65%); animation: driftB 18s ease-in-out infinite }
-.orb.c { width: 560px; height: 560px; left: 30%; bottom: -260px; background: radial-gradient(circle, rgba(88,52,220,.6), transparent 65%); animation: driftC 16s ease-in-out infinite }
+  background: linear-gradient(118deg, #6d31f4 0%, #28a8d0 50%, #3013a9 100%); background-size: 200% 200%;
+  animation: gradient-shift 15s ease alternate infinite }
 .hero-copy { position: relative; max-width: 900px; margin: 0 auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 22px; color: #fff }
 .hero-badge { display: inline-flex; align-items: center; gap: 10px; padding: 7px 14px 7px 8px; border-radius: 999px; background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.25); font-size: 13px; font-weight: 600 }
 .hero-badge b { background: #fff; color: #3a2bc4; padding: 3px 9px; border-radius: 999px; font-size: 11px; letter-spacing: .06em }
@@ -301,9 +298,7 @@ button { cursor: pointer }
 .toast.show { opacity: 1; transform: translate(-50%, 0) }
 
 @keyframes heroShift { 0%, 100% { background-position: 0% 50% } 50% { background-position: 100% 50% } }
-@keyframes driftA { 0%, 100% { transform: translate(0,0) scale(1) } 50% { transform: translate(160px,90px) scale(1.15) } }
-@keyframes driftB { 0%, 100% { transform: translate(0,0) scale(1) } 50% { transform: translate(-180px,60px) scale(.9) } }
-@keyframes driftC { 0%, 100% { transform: translate(0,0) scale(1) } 50% { transform: translate(-120px,-110px) scale(1.2) } }
+@keyframes gradient-shift { 0% { background-position: 0% 50% } 50% { background-position: 100% 50% } 100% { background-position: 0% 50% } }
 @keyframes ring { to { stroke-dashoffset: var(--o) } }
 @keyframes sweep { 0% { transform: translateX(-100%) } 100% { transform: translateX(400%) } }
 @keyframes floaty { 0%, 100% { transform: translateY(0) } 50% { transform: translateY(-10px) } }

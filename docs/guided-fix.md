@@ -87,10 +87,20 @@ Steps, in order:
    cached entry, or generate. Body `retry: true` (user Retry) may skip a fallback's cooldown.
 6. **Generate** with `generateGuidancePlan(rec, domain, persona, platform, focusIssue, siteUrl)`,
    at most once at a time per plan: concurrent requests in one instance share the call; across
-   instances a 30 s lease in the row makes later requests wait for the result.
+   instances a 30 s lease in the row makes later requests wait for the result. The claim is
+   tri-state — `claimed` (generate), `held` (wait, polling the cache), `no_row` (no cache row
+   for this user, e.g. a public viewer: generate, coalesced in-process only) — and a DB error
+   is **never** permission to generate (see "DB problems" below).
 7. **Respond** (every plan response adds `aiStatus` `ok` | `failed` | `unavailable`,
    `reasonCode` when not ok, `retryable`, and `retryAfterSeconds` during a cooldown):
    - a plan → persisted atomically for this persona, `{ plan, cached, persona, aiStatus, … }`
+   - **DB problems** (cache read or lease claim fails, or the lease is still held after the
+     30 s wait): no AI call and nothing cached. The evidence-based standard plan is served with
+     `aiStatus: 'unavailable'`, `reasonCode: 'transient:cache_unavailable'` (or
+     `transient:generation_in_progress`), `retryable: true`, `cached: false`; a rec with no
+     template gets the bare fallback with that `reason`. Recommendations that cannot be loaded
+     → **503** `{ error, reasonCode: 'transient:db_unavailable', retryable: true }` (not 404).
+     A failed lease release is logged (class/code only); the lease then expires after 30 s.
    - bare fallback → **HTTP 200** `{ plan: null, fallback: true, actions, supporting_findings, evidence, what_we_found, reason, reasonCode, aiStatus: 'unavailable', retryable: true, persona }`. Not cached. `reason` is a fixed code (Step 2 PR 1).
 
 Plan shape: `{ planFingerprint, generatedAt, evidenceSummary, steps[{ id, title, owner{action,delegation,why}, developer{action,tooling,notes}, … }], isStatic, planSource: 'ai'|'static', persona }`.
@@ -160,7 +170,9 @@ Plan shape: `{ planFingerprint, generatedAt, evidenceSummary, steps[{ id, title,
   - **Personalised entries** are regenerated only when the platform they were tailored to has
     changed (`platformKey`; legacy AI entries without one are served as before).
 - **Leases:** `guidance_plan.__generating[personaKey]` (ISO expiry). Keys starting with `__`
-  are never plans; a write releases only its own lease.
+  are never plans; a write releases only its own lease. `claimGuidanceGeneration` returns
+  `'claimed' | 'held' | 'no_row'` and throws on DB errors; `getGuidancePlan` returns `null`
+  only for a missing row and throws on DB errors.
 - **What's never cached:** bare fallbacks, and AI output that was truncated or failed parsing
   or validation (only the standard plan, with its marker, is).
 

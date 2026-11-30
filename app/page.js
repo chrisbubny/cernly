@@ -238,9 +238,6 @@ export default function Home() {
         {/* HERO */}
         <section className="hero-outer">
           <div className="band hero">
-            <div className="orb a" aria-hidden="true" />
-            <div className="orb b" aria-hidden="true" />
-            <div className="orb c" aria-hidden="true" />
 
             <div className="hero-copy">
               <h1 className="h">See what&apos;s holding<br />your website back.</h1>

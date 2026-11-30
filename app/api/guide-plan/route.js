@@ -9,7 +9,7 @@ import {
   releaseGuidanceGeneration,
   getRecommendationsByReport,
 } from '@/lib/store';
-import { generateGuidancePlan, derivePlanFingerprint } from '@/lib/guidance';
+import { generateGuidancePlan, derivePlanFingerprint, staticGuidancePlan } from '@/lib/guidance';
 import {
   decideCacheUse, aiEntry, failedEntry, responseMeta, publicPlan, isValidAiEntry,
   classifyGuidanceFailure, platformKeyFor,
@@ -21,6 +21,7 @@ const INFLIGHT = new Map();
 const LEASE_MS = 30 * 1000;
 const LEASE_POLL_MS = 1000;
 import { authorizeReport } from '@/lib/report-access';
+import { safeErrorSummary } from '@/lib/ai-log-safety';
 
 // 'cms-admin' is the canonical value the frontend sends; 'cms' is a legacy alias
 const VALID_PERSONAS = new Set(['owner', 'cms-admin', 'cms', 'developer']);
@@ -78,8 +79,17 @@ export async function POST(request) {
   // No initialization, recommendation reads, cache access, or AI before access.
   await ensureGuidanceColumns();
 
-  // Load the recommendation row for this user + report
-  const recs = await getRecommendationsByReport(report.id).catch(() => []);
+  // Load the recommendation row for this user + report. A DB failure is a 503, not
+  // a misleading 404 "not found" (honest failure states, invariant 5).
+  let recs;
+  try {
+    recs = await getRecommendationsByReport(report.id);
+  } catch (e) {
+    console.error(`[guide-plan] recommendations unavailable | rec: ${recFingerprint} | ${safeErrorSummary(e)}`);
+    return NextResponse.json({ error: 'Guidance is temporarily unavailable. Please try again.',
+      reasonCode: 'transient:db_unavailable', retryable: true }, { status: 503 });
+  }
+  recs = recs || [];
   const rec  = recs.find(r => r.fingerprint === recFingerprint);
 
   // ── Diagnostic: log rec lookup outcome ───────────────────────────────────────
@@ -134,11 +144,15 @@ export async function POST(request) {
   // Concurrent requests for the same plan share one generation: in-process via
   // INFLIGHT, across server instances via a short lease in the row (store).
   const flightKey = `${report.id}|${userId}|${recFingerprint}|${personaKey}`;
+  // A failed cache read returns { dbError } — never treated as "nothing cached".
   const decide = async () => {
-    const cached = await getGuidancePlan(recFingerprint, userId, report.id);
-    // null when this user has no row for the rec (e.g. a public-report viewer):
-    // nothing is cached for them, so no lease is needed either.
-    rowExists = cached !== null;
+    let cached;
+    try {
+      cached = await getGuidancePlan(recFingerprint, userId, report.id);
+    } catch (e) {
+      console.error(`[guide-plan] cache read failed | rec: ${recFingerprint} | ${safeErrorSummary(e)}`);
+      return { dbError: true };
+    }
     const entry  = cached?.plan?.[personaKey] || null;
     const decision = decideCacheUse(entry, {
       currentFp, platformKey, userRetry, now: Date.now(),
@@ -147,8 +161,28 @@ export async function POST(request) {
     return { entry, decision };
   };
 
-  let rowExists = false;
-  let { entry, decision } = await decide();
+  // Lease operations (lib/store.js). claim → 'claimed' | 'held' | 'no_row' | 'error'.
+  // 'error' is a failed DB operation and is NEVER permission to generate.
+  let leaseState = null;
+  const claim = async () => {
+    try {
+      return await claimGuidanceGeneration(...cacheArgs, new Date(Date.now() + LEASE_MS).toISOString());
+    } catch (e) {
+      console.error(`[guide-plan] lease claim failed | rec: ${recFingerprint} | ${safeErrorSummary(e)}`);
+      return 'error';
+    }
+  };
+  // Only a lease this request holds is released. A failed release is logged; the
+  // lease then expires on its own after LEASE_MS.
+  const release = async () => {
+    if (leaseState !== 'claimed') return;
+    try { await releaseGuidanceGeneration(...cacheArgs); leaseState = 'released'; }
+    catch (e) { console.error(`[guide-plan] lease release failed (expires in ${LEASE_MS / 1000}s) | rec: ${recFingerprint} | ${safeErrorSummary(e)}`); }
+  };
+
+  let initial = await decide();
+  if (initial.dbError) return NextResponse.json(degradedResponse('cache_unavailable'));
+  let { entry, decision } = initial;
   console.info('[guide-plan:diag] cache', decision.action.toUpperCase(), '| why:', decision.why,
     '| rec:', recFingerprint, '| personaKey:', personaKey);
   if (decision.action === 'serve') {
@@ -156,24 +190,30 @@ export async function POST(request) {
   }
 
   const generate = async () => {
-    // Cross-instance lease. If another instance holds it, wait for its result.
-    const leaseUntil = new Date(Date.now() + LEASE_MS).toISOString();
-    let claimed = !rowExists || await claimGuidanceGeneration(...cacheArgs, leaseUntil).catch(() => true);
-    for (let waited = 0; !claimed && waited < LEASE_MS; waited += LEASE_POLL_MS) {
+    // Cross-instance lease. If another request holds it, wait for its result; never
+    // generate on a failed lease operation or after the wait times out.
+    leaseState = await claim();
+    for (let waited = 0; leaseState === 'held' && waited < LEASE_MS; waited += LEASE_POLL_MS) {
       await new Promise(r => setTimeout(r, LEASE_POLL_MS));
-      ({ entry, decision } = await decide());
+      const d = await decide();
+      if (d.dbError) return { degraded: 'cache_unavailable' };
+      ({ entry, decision } = d);
       if (decision.action === 'serve') return { served: entry, decision };
-      claimed = await claimGuidanceGeneration(...cacheArgs, new Date(Date.now() + LEASE_MS).toISOString()).catch(() => true);
+      leaseState = await claim();
     }
+    if (leaseState === 'error') return { degraded: 'cache_unavailable' };
+    if (leaseState === 'held') return { degraded: 'generation_in_progress' };
+    // 'claimed', or 'no_row' (no cache row for this user, e.g. a public-report viewer:
+    // nothing to lease or cache; concurrent requests are coalesced in-process only).
     try {
       console.info('[guide-plan:diag] generating plan | rec:', recFingerprint,
-        '| group_key:', rec.group_key || 'null', '| why:', decision.why,
+        '| group_key:', rec.group_key || 'null', '| why:', decision.why, '| lease:', leaseState,
         '| platform:', platform?.name || 'unknown',
         '| platformSource:', detectedPlatform ? 'scan' : userPlatform?.name ? 'user' : 'none');
       const plan = await generateGuidancePlan(rec, domain, persona, platform, safeFocusIssue, siteUrl);
       return { plan, previous: entry };
     } catch (e) {
-      await releaseGuidanceGeneration(...cacheArgs).catch(() => {});
+      await release();
       throw e;
     }
   };
@@ -181,10 +221,11 @@ export async function POST(request) {
   let outcome;
   if (INFLIGHT.has(flightKey)) {
     outcome = await INFLIGHT.get(flightKey);
-    if (outcome.response) return NextResponse.json({ ...outcome.response, cached: true });
+    if (outcome.response) return NextResponse.json({ ...outcome.response, cached: outcome.response.cached ?? true });
   } else {
     const p = (async () => {
       const r = await generate();
+      if (r.degraded) return { response: degradedResponse(r.degraded) };
       if (r.served) return { response: { plan: publicPlan(r.served), persona, ...responseMeta(r.served, r.decision) } };
       return { response: await persist(r.plan, r.previous) };
     })();
@@ -192,6 +233,37 @@ export async function POST(request) {
     try { outcome = await p; } finally { INFLIGHT.delete(flightKey); }
   }
   return NextResponse.json({ ...outcome.response, cached: outcome.response.cached ?? false });
+
+  // ── Fallback responses (no AI call, nothing cached) ──────────────────────────
+  // Bare fallback: no static template covers this rec.
+  function bareFallback(reason, failureClass, actions) {
+    return {
+      plan: null,
+      fallback: true,
+      actions: actions || rec.actions || [],
+      supporting_findings: rec.supporting_findings || null,
+      evidence: rec.evidence || null,
+      what_we_found: rec.what_we_found || rec.explanation || null,
+      reason,
+      aiStatus: 'unavailable',
+      reasonCode: `${failureClass}:${reason}`,
+      retryable: true,
+      persona,
+    };
+  }
+  // The cache could not be read or leased ('cache_unavailable'), or another request
+  // is still generating after the lease wait ('generation_in_progress'): serve the
+  // evidence-based static plan, labelled as not personalised, and call no AI.
+  function degradedResponse(reason) {
+    console.warn(`[guide-plan] serving static guidance without AI | reason: ${reason} | rec: ${recFingerprint}`);
+    const staticPlan = staticGuidancePlan(rec, persona, focusFingerprintId);
+    if (!staticPlan) return { ...bareFallback(reason, 'transient'), cached: false };
+    return {
+      plan: { ...publicPlan(staticPlan), aiStatus: 'unavailable', reasonCode: `transient:${reason}` },
+      persona, cached: false,
+      aiStatus: 'unavailable', reasonCode: `transient:${reason}`, retryable: true,
+    };
+  }
 
   // ── Persist (atomic per persona; never replaces personalized guidance) ──────
   async function persist(plan, previous) {
@@ -204,22 +276,10 @@ export async function POST(request) {
     if (plan.fallback) {
       // No standard template for this rec: nothing usable to cache (KI-3). The
       // response carries the rec's own evidence and a fixed reason code.
-      await releaseGuidanceGeneration(...cacheArgs).catch(() => {});
+      await release();
       console.error('[guide-plan] bare fallback (no static template) | reason:',
         plan.reason || 'unknown', '| rec:', recFingerprint, '| report:', reportId);
-      return {
-        plan: null,
-        fallback: true,
-        actions: plan.actions || rec.actions || [],
-        supporting_findings: rec.supporting_findings || null,
-        evidence: rec.evidence || null,
-        what_we_found: rec.what_we_found || rec.explanation || null,
-        reason: plan.reason || 'unknown',
-        aiStatus: 'unavailable',
-        reasonCode: `${classifyGuidanceFailure(plan.reason)}:${plan.reason || 'unknown'}`,
-        retryable: true,
-        persona,
-      };
+      return bareFallback(plan.reason || 'unknown', classifyGuidanceFailure(plan.reason), plan.actions);
     }
 
     const failed = plan.planSource === 'static';
@@ -231,12 +291,12 @@ export async function POST(request) {
     try {
       written = await setGuidancePlanEntry(...cacheArgs, newEntry, { planFingerprint: currentFp, protectAi: failed });
     } catch (e) {
-      console.error('[guide-plan] failed to cache plan | rec:', recFingerprint, '| error:', e.name);
-      await releaseGuidanceGeneration(...cacheArgs).catch(() => {});
+      console.error(`[guide-plan] failed to cache plan | rec: ${recFingerprint} | ${safeErrorSummary(e)}`);
+      await release();
     }
-    if (failed && !written) {
+    if (failed && !written && leaseState === 'claimed') {
       // Refused: personalized guidance for this fingerprint was written meanwhile. Serve it.
-      const fresh = (await getGuidancePlan(recFingerprint, userId, report.id))?.plan?.[personaKey];
+      const fresh = (await getGuidancePlan(recFingerprint, userId, report.id).catch(() => null))?.plan?.[personaKey];
       if (isValidAiEntry(fresh) && fresh.planFingerprint === currentFp) {
         console.info('[guide-plan:diag] fallback not cached: personalized guidance exists | rec:', recFingerprint);
         return { plan: publicPlan(fresh), cached: true, persona, ...responseMeta(fresh) };

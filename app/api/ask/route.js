@@ -174,7 +174,7 @@ export async function POST(request) {
           report.recommendations = recs || [];
           console.log(`[Ask API] [${reqId}] fetched ${report.recommendations.length} recommendations`);
         } catch (recErr) {
-          console.error(`[Ask API] [${reqId}] getRecommendationsByReport failed: ${recErr.message}`);
+          console.error(`[Ask API] [${reqId}] getRecommendationsByReport failed: ${safeErrorSummary(recErr)}`);
           report.recommendations = [];
         }
 
@@ -350,7 +350,7 @@ ${focusBlock}${elementBlock}${focusRecBlock}${stepBlock}${assessmentBlock}${recs
       }
     } catch (contextErr) {
       // Surface DB and context-build failures — previously these were swallowed silently.
-      console.error(`[Ask API] [${reqId}] Context build failed at stage=${contextStage}: ${contextErr.message}`);
+      console.error(`[Ask API] [${reqId}] Context build failed at stage=${contextStage}: ${safeErrorSummary(contextErr)}`);
       return NextResponse.json({ error: 'Report context is unavailable. Please try again.' }, { status: 503 });
     }
   }
@@ -532,8 +532,9 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
     });
 
   } catch (e) {
-    // Internal error detail stays in the server log, tagged with reqId (CLAUDE.md §9).
-    console.error(`[Ask API] [${reqId}] unexpected outer error: ${safeErrorSummary(e)} message=${e.message}`);
+    // Class name and system code only (CLAUDE.md §9): an exception message here can quote
+    // model output (JSON.parse), DB values or request content, so it never reaches the log.
+    console.error(`[Ask API] [${reqId}] unexpected outer error: ${safeErrorSummary(e)}`);
     return await failure(500, 'ask_failed', 'Something went wrong while answering. Please try again.', {
       retryable: true,
       debug: { reqId, stage: 'unexpected_error' },
