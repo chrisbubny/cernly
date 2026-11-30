@@ -108,22 +108,29 @@ test('race: AI write and fallback write for the same persona, concurrently, 25 r
   }
 });
 
-test('lease: 30 concurrent claims for one persona → exactly one succeeds', async () => {
+test('lease: 30 concurrent claims for one persona → exactly one "claimed", 29 "held"', async () => {
   await setMap({ owner: FAILED });
   const r = await Promise.all(Array.from({ length: 30 }, () => store.claimGuidanceGeneration(...KEY, 'owner', soon())));
-  assert.equal(r.filter(Boolean).length, 1);
+  assert.equal(r.filter(x => x === 'claimed').length, 1);
+  assert.equal(r.filter(x => x === 'held').length, 29);
+});
+
+test('lease: 30 concurrent claims on an expired lease → still exactly one "claimed"', async () => {
+  await setMap({ owner: FAILED, __generating: { owner: new Date(Date.now() - 1000).toISOString() } });
+  const r = await Promise.all(Array.from({ length: 30 }, () => store.claimGuidanceGeneration(...KEY, 'owner', soon())));
+  assert.deepEqual([r.filter(x => x === 'claimed').length, r.filter(x => x === 'held').length], [1, 29]);
 });
 
 test('lease: per persona; an expired lease can be reclaimed; release frees it', async () => {
   await setMap({});
-  assert.equal(await store.claimGuidanceGeneration(...KEY, 'owner', soon()), true);
-  assert.equal(await store.claimGuidanceGeneration(...KEY, 'developer', soon()), true);
-  assert.equal(await store.claimGuidanceGeneration(...KEY, 'owner', soon()), false);
+  assert.equal(await store.claimGuidanceGeneration(...KEY, 'owner', soon()), 'claimed');
+  assert.equal(await store.claimGuidanceGeneration(...KEY, 'developer', soon()), 'claimed');
+  assert.equal(await store.claimGuidanceGeneration(...KEY, 'owner', soon()), 'held');
   await setMap({ __generating: { owner: new Date(Date.now() - 1000).toISOString() } });
-  assert.equal(await store.claimGuidanceGeneration(...KEY, 'owner', soon()), true, 'expired lease reclaimed');
+  assert.equal(await store.claimGuidanceGeneration(...KEY, 'owner', soon()), 'claimed', 'expired lease reclaimed');
   await store.releaseGuidanceGeneration(...KEY, 'owner');
   assert.ok(!('__generating' in (await getMap())), 'empty lease map removed');
-  assert.equal(await store.claimGuidanceGeneration(...KEY, 'owner', soon()), true);
+  assert.equal(await store.claimGuidanceGeneration(...KEY, 'owner', soon()), 'claimed');
 });
 
 test('a write releases only its own lease and keeps the others', async () => {
@@ -136,9 +143,10 @@ test('a write releases only its own lease and keeps the others', async () => {
   assert.equal(map.owner.aiStatus, 'failed');
 });
 
-test('no recommendation row for this user → claim and write return false, nothing created', async () => {
+test('no recommendation row for this user → claim "no_row", write false, nothing created', async () => {
   const other = [FP, 'someone-else', REPORT];
-  assert.equal(await store.claimGuidanceGeneration(...other, 'owner', soon()), false);
+  assert.equal(await store.claimGuidanceGeneration(...other, 'owner', soon()), 'no_row');
+  assert.equal(await store.getGuidancePlan(...other), null, 'no row reads as null');
   assert.equal(await store.setGuidancePlanEntry(...other, 'owner', FAILED, { planFingerprint: 'fp1' }), false);
   assert.equal((await raw.query('SELECT count(*)::int AS n FROM recommendations WHERE report_id = $1', [REPORT])).rows[0].n, 1);
 });
@@ -146,4 +154,12 @@ test('no recommendation row for this user → claim and write return false, noth
 test('getGuidancePlan reads what the writes stored', async () => {
   await setMap({ owner: AI });
   assert.deepEqual((await store.getGuidancePlan(...KEY)).plan.owner, AI);
+});
+
+test('DB errors THROW from getGuidancePlan and claimGuidanceGeneration (never null / a claim)', async () => {
+  // A real PostgreSQL error: report_id is INTEGER, so this fails inside the statement.
+  const bad = [FP, USER, 'not-an-integer'];
+  await assert.rejects(store.getGuidancePlan(...bad), e => e.code === '22P02');
+  await assert.rejects(store.claimGuidanceGeneration(...bad, 'owner', soon()), e => e.code === '22P02');
+  await assert.rejects(store.releaseGuidanceGeneration(...bad, 'owner'), e => e.code === '22P02');
 });
