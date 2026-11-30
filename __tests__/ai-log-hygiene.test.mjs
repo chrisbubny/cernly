@@ -47,7 +47,7 @@ const SCRIPTS = {
   'provider error, free-text type': anth({ error: { type: SENT_PROV, message: SENT_PROV } }, 500),
   'unparseable output':             text(`Sure! Here you go: ${SENT_OUT} {`),
   'truncated output':               text(`{"summary": "${SENT_OUT}`, 'max_tokens'),
-  'valid JSON, wrong shape':        text(JSON.stringify({ unexpected: SENT_OUT, confidence: { level: SENT_OUT }, top_opportunity: { recommendation_fingerprints: [SENT_OUT], rationale: 'x' } })),
+  'valid JSON, wrong shape':        text(JSON.stringify({ [SENT_OUT]: 1, unexpected: SENT_OUT, confidence: { level: SENT_OUT }, top_opportunity: { recommendation_fingerprints: [SENT_OUT], rationale: 'x' } })),
   'empty text with other blocks':   anth({ stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: SENT_OUT }] }),
   'network error':                  async () => { const e = new TypeError(`fetch failed ${SENT_NET}`); e.cause = { code: 'ECONNRESET', message: SENT_NET }; throw e; },
 };
