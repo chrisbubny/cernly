@@ -303,7 +303,7 @@ This field is returned to the browser and visible in DevTools. Every value is a 
 - `lastFailure` — `empty_content` | `status_<n>` | `timeout` | `network_error`.
 - **Never include** in `_debug` (or in `/api/guide-plan`'s `reason`, which is a fixed code too): error messages, provider error bodies, DB errors, SQL, prompt text, model output, credentials, stack traces or PII.
 
-**Logs from AI callers** (`lib/ai-log-safety.js`): status, error type, model, tokens, durations, lengths, stop_reason, block types, error class and system code. Never provider error bodies or messages, model output (including `JSON.parse` error text, which quotes its input), prompt text or keys. Internal (non-provider) exception messages may go to server logs, tagged with `reqId`.
+**Logs from AI callers** (`lib/ai-log-safety.js`): status, error type, model, tokens, durations, lengths, stop_reason, block types, error class and system code. Never provider error bodies or messages, model output (including `JSON.parse` error text, which quotes its input), prompt text or keys. Exception messages are not logged on AI routes (`/api/ask`, `/api/guide-plan`, `/api/vision`), even internal ones: a DB driver message can quote row values, a `JSON.parse` message quotes model output, and an outer catch can see anything — log `safeErrorSummary(e)` (class name + system code) tagged with `reqId`. Enforced by `ai-log-hygiene` (exception-path cases).
 
 If the `_debug` field ever needs to expose more context for production diagnosis, route that detail to server logs only (tagged with `reqId`) and keep `_debug` minimal.
 
