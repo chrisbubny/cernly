@@ -1,21 +1,16 @@
 #!/usr/bin/env node
-// Migration runner — run with: DATABASE_URL=... node scripts/migrate.js
+// Migration runner — run with: DATABASE_URL=... node scripts/migrate.js  (npm run migrate)
 // Or: npx dotenv -e .env.local -- node scripts/migrate.js
+//
+// This CLI is the only controlled path for schema changes. There is no HTTP
+// migration endpoint (the former GET /api/admin/migrate was removed — KI-30).
+// Importing this module has no side effects; the runner starts only when the
+// file is executed directly.
 
 import { Pool } from 'pg';
+import { pathToFileURL } from 'node:url';
 
-const dbUrl = (process.env.DATABASE_URL || '')
-  .replace(/[?&]sslmode=[^&]*/g, '').replace(/\?$/, '')
-  .replace(/\/[^/?]+$/, '/defaultdb');
-
-if (!dbUrl || dbUrl.includes('password@host')) {
-  console.error('❌  Set DATABASE_URL before running this script.');
-  process.exit(1);
-}
-
-const pool = new Pool({ connectionString: dbUrl, ssl: { rejectUnauthorized: false }, options: '--search_path=app' });
-
-const migrations = [
+export const migrations = [
   {
     name: '001_add_site_type_ux_columns',
     sql: `
@@ -100,9 +95,32 @@ const migrations = [
       CREATE INDEX IF NOT EXISTS site_preferences_domain_idx ON site_preferences (domain);
     `,
   },
+  {
+    name: '005_add_report_insight_columns',
+    sql: `
+      -- Columns written by saveReport (ai_insights) and the Vision route
+      -- (ux_annotations, via lib/store.js). They were previously added only by the
+      -- public GET /api/admin/migrate endpoint (removed, KI-30), so neither
+      -- db/schema.sql, the ensure*() functions nor this runner created them.
+      -- Additive and idempotent: a no-op on databases where they already exist.
+      ALTER TABLE reports
+        ADD COLUMN IF NOT EXISTS ai_insights    JSONB,
+        ADD COLUMN IF NOT EXISTS ux_annotations JSONB;
+    `,
+  },
 ];
 
 async function run() {
+  const dbUrl = (process.env.DATABASE_URL || '')
+    .replace(/[?&]sslmode=[^&]*/g, '').replace(/\?$/, '')
+    .replace(/\/[^/?]+$/, '/defaultdb');
+
+  if (!dbUrl || dbUrl.includes('password@host')) {
+    console.error('❌  Set DATABASE_URL before running this script.');
+    process.exit(1);
+  }
+
+  const pool = new Pool({ connectionString: dbUrl, ssl: { rejectUnauthorized: false }, options: '--search_path=app' });
   const db = await pool.connect();
   try {
     // Create migrations table if it doesn't exist
@@ -140,4 +158,6 @@ async function run() {
   }
 }
 
-run().catch(err => { console.error(err); process.exit(1); });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  run().catch(err => { console.error(err); process.exit(1); });
+}
