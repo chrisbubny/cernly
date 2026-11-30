@@ -12,6 +12,108 @@ import { pathToFileURL } from 'node:url';
 
 export const migrations = [
   {
+    name: '000_baseline_schema',
+    sql: `
+      -- Baseline: every table, column and index that used to come from outside this
+      -- runner — db/schema.sql, the former GET /api/init-db endpoint (removed, KI-34)
+      -- and the runtime ensure*() functions in lib/store.js (which still run, and stay
+      -- idempotent). With this, the runner alone initialises a completely fresh
+      -- database. Every statement is IF NOT EXISTS, so on an existing database it is a
+      -- no-op. Columns owned by later migrations (001, 003, 005) are left to them.
+
+      -- reports (db/schema.sql, init-db)
+      CREATE TABLE IF NOT EXISTS reports (
+        id           SERIAL PRIMARY KEY,
+        url          TEXT NOT NULL,
+        scores       JSONB,
+        issues       JSONB,
+        ai_summary   TEXT,
+        lh_data      JSONB,
+        seo_data     JSONB,
+        ssl_data     JSONB,
+        a11y_data    JSONB,
+        paid         BOOLEAN NOT NULL DEFAULT false,
+        user_id      TEXT,
+        created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at   TIMESTAMPTZ
+      );
+      CREATE INDEX IF NOT EXISTS idx_reports_user    ON reports(user_id) WHERE user_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at);
+      -- ensureSlugColumn, ensurePublicColumn, ensureAssessmentColumns
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS slug TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS reports_slug_idx ON reports (slug) WHERE slug IS NOT NULL;
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS is_public BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS assessment        JSONB;
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS assessment_status TEXT;
+
+      -- subscriptions (db/schema.sql, init-db)
+      CREATE TABLE IF NOT EXISTS subscriptions (
+        id                   SERIAL PRIMARY KEY,
+        user_id              TEXT NOT NULL,
+        stripe_customer_id   TEXT,
+        stripe_sub_id        TEXT UNIQUE,
+        status               TEXT NOT NULL DEFAULT 'active',
+        plan                 TEXT NOT NULL DEFAULT 'pro',
+        current_period_end   TIMESTAMPTZ,
+        cancel_at_period_end BOOLEAN NOT NULL DEFAULT false,
+        created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_subs_user   ON subscriptions(user_id);
+      CREATE INDEX IF NOT EXISTS idx_subs_stripe ON subscriptions(stripe_sub_id) WHERE stripe_sub_id IS NOT NULL;
+
+      -- recommendations (ensureRecommendationsTable, ensureGuidanceColumns)
+      CREATE TABLE IF NOT EXISTS recommendations (
+        id                   SERIAL PRIMARY KEY,
+        report_id            INTEGER REFERENCES reports(id) ON DELETE CASCADE,
+        user_id              TEXT,
+        fingerprint          TEXT NOT NULL,
+        title                TEXT NOT NULL,
+        explanation          TEXT,
+        why_it_matters       TEXT,
+        category             TEXT NOT NULL,
+        priority             TEXT NOT NULL CHECK (priority IN ('critical','high','medium','low')),
+        finding_fingerprints JSONB,
+        supporting_findings  JSONB,
+        evidence             JSONB,
+        actions              JSONB,
+        effort               TEXT CHECK (effort IN ('low','medium','high') OR effort IS NULL),
+        confidence           TEXT CHECK (confidence IN ('high','medium','low') OR confidence IS NULL),
+        verification_approach TEXT,
+        status               TEXT NOT NULL DEFAULT 'open'
+                             CHECK (status IN ('open','in_progress','dismissed','verified')),
+        ai_enriched          BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS recommendations_report_id_idx ON recommendations (report_id);
+      CREATE INDEX IF NOT EXISTS recommendations_user_id_idx   ON recommendations (user_id)
+        WHERE user_id IS NOT NULL;
+      ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS supporting_findings JSONB;
+      ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS group_key TEXT;
+      ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS guidance_plan JSONB DEFAULT NULL;
+
+      -- work_items (init-db, ensureWorkItemsTable, ensureGuidanceColumns)
+      CREATE TABLE IF NOT EXISTS work_items (
+        id                SERIAL       PRIMARY KEY,
+        user_id           TEXT         NOT NULL,
+        rec_fingerprint   TEXT         NOT NULL,
+        scope_key         TEXT         NOT NULL,
+        user_status       TEXT         NOT NULL DEFAULT 'open'
+                          CHECK (user_status IN ('open','in_progress','verify','dismissed')),
+        verified_status   TEXT         CHECK (verified_status IN
+                            ('still_detected','likely_resolved','partially_resolved','unable_to_verify')),
+        verified_report_id INTEGER     REFERENCES reports(id) ON DELETE SET NULL,
+        verified_at       TIMESTAMPTZ,
+        created_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+        updated_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, rec_fingerprint, scope_key)
+      );
+      CREATE INDEX IF NOT EXISTS work_items_user_idx  ON work_items (user_id);
+      CREATE INDEX IF NOT EXISTS work_items_scope_idx ON work_items (user_id, scope_key);
+      ALTER TABLE work_items ADD COLUMN IF NOT EXISTS guide_progress JSONB DEFAULT NULL;
+    `,
+  },
+  {
     name: '001_add_site_type_ux_columns',
     sql: `
       -- Add dedicated columns for site_type and ux_insights
@@ -110,7 +212,86 @@ export const migrations = [
   },
 ];
 
-async function run() {
+// Every table/column the application reads or writes (lib/store.js). Checked after
+// the migrations so a run never reports success on an incomplete schema.
+export const REQUIRED_SCHEMA = {
+  reports: ['id', 'url', 'scores', 'issues', 'ai_summary', 'lh_data', 'seo_data', 'ssl_data', 'a11y_data',
+    'paid', 'user_id', 'created_at', 'expires_at', 'slug', 'is_public', 'assessment', 'assessment_status',
+    'site_type', 'ux_score', 'ux_insights', 'ai_insights', 'ux_annotations'],
+  subscriptions: ['id', 'user_id', 'stripe_customer_id', 'stripe_sub_id', 'status', 'plan',
+    'current_period_end', 'cancel_at_period_end', 'created_at', 'updated_at'],
+  recommendations: ['id', 'report_id', 'user_id', 'fingerprint', 'title', 'explanation', 'why_it_matters',
+    'category', 'priority', 'finding_fingerprints', 'supporting_findings', 'evidence', 'actions', 'effort',
+    'confidence', 'verification_approach', 'status', 'ai_enriched', 'created_at', 'group_key',
+    'guidance_plan', 'rec_type'],
+  work_items: ['id', 'user_id', 'rec_fingerprint', 'scope_key', 'user_status', 'verified_status',
+    'verified_report_id', 'verified_at', 'created_at', 'updated_at', 'guide_progress'],
+  ask_usage: ['user_id', 'month', 'ask_count'],
+  site_preferences: ['user_id', 'domain', 'platform_name', 'platform_category', 'confirmed_at'],
+};
+
+/** Missing "table.column" entries in `schema` (empty array = complete). */
+export async function verifySchema(db, schema = 'app') {
+  const { rows } = await db.query(
+    'SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = $1', [schema]);
+  const have = new Set(rows.map(r => `${r.table_name}.${r.column_name}`));
+  return Object.entries(REQUIRED_SCHEMA).flatMap(([t, cols]) => cols.map(c => `${t}.${c}`).filter(k => !have.has(k)));
+}
+
+/**
+ * Apply pending migrations on a connected client whose search_path is `schema`.
+ * Sets lock_timeout (default 5s) for the session.
+ * Creates the schema when it does not exist (fresh database), records each
+ * migration in schema_migrations, and verifies the final schema. Throws on any
+ * failure; each migration runs in its own transaction.
+ * @returns {{ applied: string[], skipped: string[] }}
+ */
+export async function runMigrations(db, { schema = 'app', log = console.log, lockTimeout = '5s' } = {}) {
+  // ALTER TABLE … IF NOT EXISTS takes an ACCESS EXCLUSIVE lock even when it changes
+  // nothing. On a live database, give up (and roll back that migration) rather than
+  // queue behind long queries and block application traffic; rerun later.
+  await db.query(`SET lock_timeout = '${/^\d+(ms|s)$/.test(lockTimeout) ? lockTimeout : '5s'}'`);
+  const exists = (await db.query('SELECT to_regnamespace($1) IS NOT NULL AS ok', [schema])).rows[0].ok;
+  if (!exists) {
+    // Checked first: CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even
+    // when the schema exists, which an existing deployment's role may lack.
+    await db.query(`CREATE SCHEMA ${db.escapeIdentifier ? db.escapeIdentifier(schema) : '"' + schema.replace(/"/g, '""') + '"'}`);
+    log(`🆕  created schema ${schema}`);
+  }
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      name TEXT PRIMARY KEY,
+      run_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+  const applied = [], skipped = [];
+  for (const m of migrations) {
+    const existing = await db.query('SELECT 1 FROM schema_migrations WHERE name = $1', [m.name]);
+    if (existing.rows.length > 0) {
+      log(`⏭  ${m.name} — already applied`);
+      skipped.push(m.name);
+      continue;
+    }
+    log(`⚙️  Running ${m.name}…`);
+    await db.query('BEGIN');
+    try {
+      await db.query(m.sql);
+      await db.query('INSERT INTO schema_migrations (name) VALUES ($1)', [m.name]);
+      await db.query('COMMIT');
+      log(`✅  ${m.name} — done`);
+      applied.push(m.name);
+    } catch (err) {
+      await db.query('ROLLBACK');
+      throw Object.assign(new Error(`${m.name} failed: ${err.message}`), { code: err.code });
+    }
+  }
+  const missing = await verifySchema(db, schema);
+  if (missing.length) throw new Error(`schema incomplete after migrations: ${missing.join(', ')}`);
+  log('\nAll migrations applied; schema verified.');
+  return { applied, skipped };
+}
+
+async function main() {
   const dbUrl = (process.env.DATABASE_URL || '')
     .replace(/[?&]sslmode=[^&]*/g, '').replace(/\?$/, '')
     .replace(/\/[^/?]+$/, '/defaultdb');
@@ -123,35 +304,11 @@ async function run() {
   const pool = new Pool({ connectionString: dbUrl, ssl: { rejectUnauthorized: false }, options: '--search_path=app' });
   const db = await pool.connect();
   try {
-    // Create migrations table if it doesn't exist
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        name TEXT PRIMARY KEY,
-        run_at TIMESTAMPTZ DEFAULT NOW()
-      )
-    `);
-
-    for (const m of migrations) {
-      const existing = await db.query('SELECT 1 FROM schema_migrations WHERE name = $1', [m.name]);
-      if (existing.rows.length > 0) {
-        console.log(`⏭  ${m.name} — already applied`);
-        continue;
-      }
-
-      console.log(`⚙️  Running ${m.name}…`);
-      await db.query('BEGIN');
-      try {
-        await db.query(m.sql);
-        await db.query('INSERT INTO schema_migrations (name) VALUES ($1)', [m.name]);
-        await db.query('COMMIT');
-        console.log(`✅  ${m.name} — done`);
-      } catch (err) {
-        await db.query('ROLLBACK');
-        console.error(`❌  ${m.name} failed:`, err.message);
-        process.exit(1);
-      }
-    }
-    console.log('\nAll migrations applied.');
+    await runMigrations(db);
+  } catch (err) {
+    // The runner is operator-facing; DB error text is shown, never logged by the app.
+    console.error(`❌  ${err.message}`);
+    process.exitCode = 1;
   } finally {
     db.release();
     await pool.end();
@@ -159,5 +316,5 @@ async function run() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  run().catch(err => { console.error(err); process.exit(1); });
+  main().catch(err => { console.error(err); process.exit(1); });
 }
