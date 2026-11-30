@@ -216,6 +216,24 @@ Owner decision D2, 2026-11-29.
 - **Enforced by:** `coverage-copy.test.mjs`, `lib/__tests__/stage2`, `pdf-render-parity`,
   browser `report-ui.spec.mjs` (Coverage limitations).
 
+### ADR-024 — Fallback guidance is cached with a failure marker and retried · Active
+Step 2 PR 2, 2026-11-29 (KI-16; owner decision D9). Amends ADR-006.
+- **Decision:** A standard plan produced because AI failed is cached *with* a marker
+  (`aiStatus: 'failed'`, failure class, reason code, attempts, `retryAfter`) and regenerated
+  after a cooldown or on user Retry. Valid personalised guidance is never replaced by a
+  fallback; the guard is in the write statement itself. Writes are atomic per persona.
+  Generation is deduplicated in-process and across instances (row lease). Cache identity
+  (`personaKey`, `planFingerprint`) is unchanged, so existing plans stay valid; legacy
+  static entries get one controlled retry and keep their content if it fails.
+- **Why:** a 30-second outage previously pinned standard guidance until the rec changed.
+- **Provisional:** cooldown values pending D7 live diagnostics.
+- **Modules:** `lib/guidance-cache.js` (policy), `lib/store.js` (`setGuidancePlanEntry`,
+  `claimGuidanceGeneration`, `releaseGuidanceGeneration`), `app/api/guide-plan/route.js`,
+  `GuidedFix.js` (Retry sends `retry: true`; "Try personalising again").
+- **Enforced by:** `lib/__tests__/guidance-cache`, `guidance-cache-route`,
+  `guidance-cache-db` (real PostgreSQL, `--with-db`), `guidance-truncation-regression`,
+  browser `guided-fix.spec.mjs`.
+
 ### ADR-019 — Finding catalog: severity separate from remediation eligibility · Accepted (Phase 1)
 Owner review 2026-11-29.
 - **Decision:**

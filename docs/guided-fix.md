@@ -76,11 +76,15 @@ Steps, in order:
 3. **Ensure columns**, then load recommendations by integer `report.id` (ADR-003). 404 when
    the fingerprint isn't among them.
 4. **Sanitize `focusIssue`.** Strings only, length-capped.
-5. **Check the cache** (§6). On a hit: `{ plan, cached: true, persona }`.
-6. **Generate** with `generateGuidancePlan(rec, domain, persona, platform, focusIssue, siteUrl)`.
-7. **Respond:**
-   - a plan → persisted, `{ plan, cached: false, persona }`
-   - bare fallback → **HTTP 200** `{ plan: null, fallback: true, actions, supporting_findings, evidence, what_we_found, reason, persona }`. Not cached.
+5. **Decide from the cache** (§6, `lib/guidance-cache.js` `decideCacheUse`): serve the
+   cached entry, or generate. Body `retry: true` (user Retry) may skip a fallback's cooldown.
+6. **Generate** with `generateGuidancePlan(rec, domain, persona, platform, focusIssue, siteUrl)`,
+   at most once at a time per plan: concurrent requests in one instance share the call; across
+   instances a 30 s lease in the row makes later requests wait for the result.
+7. **Respond** (every plan response adds `aiStatus` `ok` | `failed` | `unavailable`,
+   `reasonCode` when not ok, `retryable`, and `retryAfterSeconds` during a cooldown):
+   - a plan → persisted atomically for this persona, `{ plan, cached, persona, aiStatus, … }`
+   - bare fallback → **HTTP 200** `{ plan: null, fallback: true, actions, supporting_findings, evidence, what_we_found, reason, reasonCode, aiStatus: 'unavailable', retryable: true, persona }`. Not cached. `reason` is a fixed code (Step 2 PR 1).
 
 Plan shape: `{ planFingerprint, generatedAt, evidenceSummary, steps[{ id, title, owner{action,delegation,why}, developer{action,tooling,notes}, … }], isStatic, planSource: 'ai'|'static', persona }`.
 
@@ -131,10 +135,27 @@ Plan shape: `{ planFingerprint, generatedAt, evidenceSummary, steps[{ id, title,
   - Bumping the version tag invalidates every cached plan.
 - **Isolation.** Plans are per user and per report. A rescan creates new recommendation rows,
   so plans are regenerated.
-- **What's never cached:** bare fallbacks, truncated responses and failed validations.
-- **Discrepancy (KI-16).** When AI fails for a group rec, the **static substitute is cached**
-  under the current `planFingerprint`. Later requests return it from cache even after AI
-  recovers. Characterized in `guidance-truncation-regression.mjs`.
+- **Writes** (`setGuidancePlanEntry`): one statement per persona — no read-merge-write, so
+  concurrent writes for different personas all persist. It refuses to replace **valid
+  personalised guidance** (an AI entry for the current fingerprint, marked or legacy) with a
+  fallback, even one written concurrently; the route then serves the AI plan.
+- **Failure markers (KI-16 fixed, Step 2 PR 2; ADR-024).** When AI fails and a standard plan
+  exists, that plan is cached with `aiStatus: 'failed'`, `failureClass`
+  (`transient` | `output` | `config`), `reasonCode`, `failedAt`, `attempts`, `retryAfter`
+  and `platformKey`, and served at once — usable guidance during an outage.
+  - **Cooldown:** 10 min × 2^(attempts−1), capped at 6 h, ±20 % jitter (provisional until D7).
+    The first open after `retryAfter` regenerates. `output` failures stop after 3 automatic
+    attempts. A user Retry skips the cooldown, except within 30 s of the last attempt.
+  - **Configuration:** a missing key is retried as soon as a key is present; other config
+    failures (401/403/400/404) are retried after 6 h or when the platform changes.
+  - **Legacy static entries** (cached before markers existed) get one controlled retry; if it
+    fails, the legacy plan content is kept and marked.
+  - **Personalised entries** are regenerated only when the platform they were tailored to has
+    changed (`platformKey`; legacy AI entries without one are served as before).
+- **Leases:** `guidance_plan.__generating[personaKey]` (ISO expiry). Keys starting with `__`
+  are never plans; a write releases only its own lease.
+- **What's never cached:** bare fallbacks, and AI output that was truncated or failed parsing
+  or validation (only the standard plan, with its marker, is).
 
 > CLAUDE.md previously described the cache key as `(recFingerprint, userId, persona,
 > planFingerprint)`. The above is the actual structure.
@@ -181,7 +202,8 @@ every time.
    `fingerprintId`.
 3. **No invented measurements** in AI plans (`validatePlan`); static plans branch on
    measured values only.
-4. **Never cache** failed, truncated or invalid generations.
+4. **Never cache** failed, truncated or invalid AI output, and never replace valid
+   personalised guidance with a fallback (`setGuidancePlanEntry` guard).
 5. **Authorize before** any recommendation read, cache read or AI call.
 6. **Planned (investigations/2026-11-29), not implemented:**
    - an explicit `guidanceStatus` (`ai | static | unavailable` + reason class)

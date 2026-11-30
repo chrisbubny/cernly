@@ -26,9 +26,8 @@
  *   F. guard order: truncation is reported as truncation, not json_parse
  *   G. a truncated fragment is never cached as an AI plan
  *
- * Newly exposed (KI-16, characterization): when AI fails for a GROUP rec, the
- * static substitute IS cached under the current planFingerprint, so later
- * requests return the static plan from cache even after AI recovers.
+ * KI-16 (fixed in Step 2 PR 2): the static substitute is cached with a failure
+ * marker and retried after a cooldown — asserted at the end of this file.
  */
 import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -41,7 +40,9 @@ mock.module(new URL('../lib/report-access.js', import.meta.url).href, { namedExp
 let recs = [];
 mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   ensureGuidanceColumns: async () => {}, getGuidancePlan: async () => null,
-  setGuidancePlan: async (fp, uid, rid, map) => { saved.push({ fp, map }); },
+  // Atomic per-persona write (PR 2): recorded as { fp, map: { [personaKey]: entry } }.
+  setGuidancePlanEntry: async (fp, uid, rid, key, entry) => { saved.push({ fp, map: { [key]: entry } }); return true; },
+  claimGuidanceGeneration: async () => true, releaseGuidanceGeneration: async () => {},
   getRecommendationsByReport: async () => structuredClone(recs),
 } });
 
@@ -141,11 +142,18 @@ test('G. a truncated response is never cached as an AI plan', async () => {
   for (const s of saved) for (const p of Object.values(s.map)) assert.notEqual(p.planSource, 'ai', 'no AI plan cached from a truncated response');
 });
 
-test('KI-16 (characterization): static substitute after an AI failure IS cached', async () => {
+// KI-16 fixed (Step 2 PR 2): the static substitute is cached WITH a failure marker and a
+// retryAfter, so it is regenerated after the cooldown. Full lifecycle (cooldown, recovery,
+// legacy entries, concurrency): __tests__/guidance-cache-route.test.mjs.
+test('KI-16: static substitute after an AI failure is cached as a marked, retryable fallback', async () => {
   recs = all;
   nextResponse = () => new Response(JSON.stringify({ error: { message: 'Overloaded' } }), { status: 529 });
-  await callRoute(groupRec);
+  const body = await (await callRoute(groupRec)).json();
   assert.equal(saved.length, 1);
-  assert.equal(saved[0].map.owner.planSource, 'static');
-  // When KI-16 is fixed, flip this: transient AI failures must not pin the static plan.
+  const e = saved[0].map.owner;
+  assert.equal(e.planSource, 'static', 'usable standard guidance');
+  assert.equal(e.aiStatus, 'failed');
+  assert.equal(e.reasonCode, 'transient:api_529');
+  assert.ok(Date.parse(e.retryAfter) > Date.now(), 'retry scheduled');
+  assert.equal(body.retryable, true);
 });

@@ -1,6 +1,7 @@
 # Step 2 — AI reliability and privacy: implementation plan
 
-Status: **approved 2026-11-29.** PR 1 (§2) implemented on `fix/ai-error-privacy`; PR 2 and PR 3 follow.
+Status: **approved 2026-11-29.** PR 1 (§2) implemented on `fix/ai-error-privacy`; PR 2 (§1) on
+`fix/guidance-cache-reliability` (ADR-024); PR 3 follows.
 Original plan text below; implementation notes are added per PR. Written 2026-11-29 after
 Step 1. Covers KI-16, KI-17, KI-18 and KI-24 (`docs/known-issues.md`), under decision D6
 and the architectural requirements of 2026-11-29. D7 (live diagnostics) is still pending
@@ -124,6 +125,17 @@ Stored inside the existing `recommendations.guidance_plan` JSONB map, per `perso
 `plan`. Existing fields and labels are unchanged in this PR; Step 4 builds the UI states
 on them. Bare fallback `reason` becomes the sanitized `reasonCode` (it currently carries
 raw text such as `api_529:Overloaded` or `fetch_error:<message>`).
+
+### 1.7a Implementation notes (PR 2)
+
+- Bare fallbacks stay uncached (no usable plan to keep), so a per-finding rec without a
+  template still re-calls the model on each open (deduplicated, not rate-limited) until KI-3
+  is addressed.
+- Platform changes are detected with `platformKey` (scan-detected, else user-confirmed); a
+  model or prompt-version change already changes `planFingerprint`.
+- A rotated but still invalid key is re-checked after 6 h (no key material is stored).
+- Responses add `aiStatus`, `reasonCode`, `retryable`, `retryAfterSeconds`; the client shows
+  "Try personalising again" on marked standard guidance and sends `retry: true` from Retry.
 
 ### 1.8 Tests
 

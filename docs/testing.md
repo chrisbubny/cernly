@@ -10,7 +10,7 @@ is broken or fixed. The decision behind it is ADR-018.
 | `npm test` | Every test file under `__tests__/` and `lib/__tests__/`, with the fixed environment below, compared test-by-test with `__tests__/known-failures.json` |
 | `npm test -- guidance ask` | Only files whose path contains a filter |
 | `npm test -- --json` | Machine-readable results |
-| `npm test -- --with-db` | Also runs `ask-quota-integration.mjs` (real PostgreSQL; **never** point it at production) |
+| `npm test -- --with-db` | Also runs the real-PostgreSQL files `ask-quota-integration.mjs` and `guidance-cache-db.mjs` (**never** production; `guidance-cache-db` refuses any non-local host). Local setup: [Local PostgreSQL](#local-postgresql) |
 | `npm run test:browser` | **Required.** Playwright suite in `__tests__/browser/` against the bundled production `ReportClient`. Fails if the browser is unavailable, if any test fails, or if any test is skipped (each skipped test is listed by name). See [Browser tests](#browser-tests) |
 | `npm run test:browser -- guided-fix` | Only matching spec files/titles. `-- --allow-skipped` reports skips without failing (local iteration only) |
 | `npm run test:all` | `npm test && npm run test:browser` — the full required run before completion |
@@ -38,9 +38,9 @@ is broken or fixed. The decision behind it is ADR-018.
 `npm test` does not run browser tests. Its summary ends with a `NOT RUN here: N browser spec
 files` line on every run, so a node-only pass is never mistaken for full coverage.
 
-**Baseline (2026-11-29, PR 1 branch):**
-- `npm test`: 64 files · 64 pass · 0 known fail · 0 new fail · 0 unexpected pass · Node 22.23.4
-- `npm run test:browser`: 33 tests · 33 passed · 0 failed · 0 skipped · Playwright 1.63.0 / Chromium
+**Baseline (2026-11-29, PR 2 branch):**
+- `npm test`: 66 files · 66 pass (68 with `--with-db` against a local cluster) · 0 known fail · 0 new fail · 0 unexpected pass · Node 22.23.4
+- `npm run test:browser`: 37 tests · 37 passed · 0 failed · 0 skipped · Playwright 1.63.0 / Chromium
 
 ## Rules for tests
 
@@ -77,6 +77,31 @@ files` line on every run, so a node-only pass is never mistaken for full coverag
 | Manual production check | The feature works at cernly.ai with real data |
 
 A mocked pass doesn't establish live AI behavior or production state.
+
+## Local PostgreSQL
+
+Concurrency and SQL semantics need a real database: in PR 2 the mocked tests passed while the
+SQL had two defects (a LIKE pattern that pruned every cached plan, and a NULL guard that
+refused writes it should allow). Both were found only by `guidance-cache-db.mjs`.
+
+`lib/store.js` always connects with SSL to database `defaultdb`, `search_path=app`. A
+throwaway local cluster (PostgreSQL 16, as in the cloud workspace):
+
+```sh
+D=/var/lib/postgresql/cernly-test; B=/usr/lib/postgresql/16/bin   # run as the postgres user
+initdb -D $D/data -A trust -U postgres
+openssl req -new -x509 -days 2 -nodes -subj '/CN=localhost' -keyout $D/server.key -out $D/server.crt
+pg_ctl -D $D/data -l $D/pg.log -o "-p 54329 -k $D -c listen_addresses=localhost -c ssl=on \
+  -c ssl_cert_file=$D/server.crt -c ssl_key_file=$D/server.key -c max_connections=250" start
+psql "host=localhost port=54329 user=postgres sslmode=require" -c 'create database defaultdb'
+psql "host=localhost port=54329 user=postgres dbname=defaultdb sslmode=require" -c 'create schema app'
+PGOPTIONS=--search_path=app psql "…dbname=defaultdb sslmode=require" -f db/schema.sql
+export DATABASE_URL=postgres://postgres@localhost:54329/defaultdb
+node --import ./lib/__tests__/alias-loader.mjs -e "const s=await import('./lib/store.js'); for (const f of ['ensureSlugColumn','ensurePublicColumn','ensureAssessmentColumns','ensureRecommendationsTable','ensureWorkItemsTable','ensureGuidanceColumns']) await s[f]?.(); process.exit(0)"
+npm run migrate && npm test -- --with-db
+```
+
+`max_connections=250` because `ask-quota-integration` opens 125 connections.
 
 ## Browser tests
 
@@ -125,7 +150,7 @@ style *is* the state (the tab bar marks the active tab only by `font-weight: 800
 | Invariants | `architecture-invariants.test.mjs` |
 | Scan / analyzers | `phase1-scan-route`, `phase1-coverage`, `insight-evidence-extraction`, `capture-desktop`, `a11y-element-evidence`, `lib/__tests__/scoring`, `lib/__tests__/stage0–5`, `regressions` (source reads: KI-28), `implementation-pass1` (Lighthouse failure logging) |
 | Findings / recommendations / Action Plan | `finding-rec-architecture`, `group-key-regression`, `fixcard-rec-matching`, `action-plan-category-pills`, `enrichment-evidence-regression`, `action-plan-dedup`, `lib/__tests__/recommendations`, `items-persistence`, `lib/__tests__/milestone1` (incl. KI-27) · browser: `report-ui` |
-| Guided Fix / guidance | `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `work-items-progress-contract` (KI-26), `investigations/lcp-breakdown-repro` (characterization) · browser: `guided-fix` |
+| Guided Fix / guidance | `lib/__tests__/guidance-cache` (policy), `guidance-cache-route` (KI-16 lifecycle, D9, concurrency), `guidance-cache-db` (SQL on real PostgreSQL), `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `work-items-progress-contract` (KI-26), `investigations/lcp-breakdown-repro` (characterization) · browser: `guided-fix` |
 | Ask | `ask-api-resilience` (incl. KI-17 `_debug` contract), `ai-log-hygiene` (all AI callers: no model output, provider text or key in logs/returns), `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (quota, KI-18) · browser: `guided-fix`, `report-ui` (drawer) |
 | Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits) · browser: `report-ui` (verification banner) |
 | Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection`, `ai-summary-token-budget`, `coverage-copy` (D2), `lib/__tests__/stage2` · PDF: `pdf-render-parity` · browser: `report-ui` (Coverage limitations) |

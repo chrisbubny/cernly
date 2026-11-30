@@ -1,0 +1,284 @@
+// /api/guide-plan cache reliability (Step 2 PR 2 — KI-16, D9).
+//
+// Drives the PRODUCTION route (app/api/guide-plan/route.js), lib/guidance.js and
+// lib/guidance-cache.js. Mocked I/O: Clerk, report access, the model transport and
+// lib/store.js — the store is an in-memory row that applies the same rules as the
+// SQL in setGuidancePlanEntry / claim / release (those statements are exercised on a
+// real database in __tests__/guidance-cache-db.mjs, --with-db). The clock is mocked.
+import { test, mock, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { isValidAiEntry, COOLDOWN_BASE_MS, RETRY_FLOOR_MS } from '../lib/guidance-cache.js';
+
+const T0 = Date.parse('2026-11-29T12:00:00Z');
+let row, aiCalls, model, writes, refusedWrites, leaseHeldElsewhere, report;
+
+mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'u1' }) } });
+mock.module(new URL('../lib/report-access.js', import.meta.url).href, { namedExports: {
+  authorizeReport: async () => ({ report: structuredClone(report) }),
+} });
+mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
+  ensureGuidanceColumns: async () => {},
+  getRecommendationsByReport: async () => structuredClone(recs),
+  getGuidancePlan: async () => (row === null ? null : { plan: structuredClone(row.map) }),
+  setGuidancePlanEntry: async (_fp, _u, _r, key, entry, { planFingerprint, protectAi }) => {
+    if (row === null) return false;
+    const cur = row.map[key];
+    if (protectAi && cur?.planFingerprint === planFingerprint && isValidAiEntry(cur)) { refusedWrites++; return false; }
+    const next = {};
+    for (const [k, v] of Object.entries(row.map)) if (!k.startsWith('__') && v?.planFingerprint === planFingerprint) next[k] = v;
+    next[key] = structuredClone(entry);
+    delete row.leases[key];
+    row.map = next;
+    writes.push({ key, entry: structuredClone(entry) });
+    return true;
+  },
+  claimGuidanceGeneration: async (_fp, _u, _r, key, until) => {
+    if (row === null) return false;
+    if (leaseHeldElsewhere) return false;
+    if (row.leases[key] && Date.parse(row.leases[key]) > Date.now()) return false;
+    row.leases[key] = until;
+    return true;
+  },
+  releaseGuidanceGeneration: async (_fp, _u, _r, key) => { if (row) delete row.leases[key]; },
+} });
+
+const { buildBaseRecommendations } = await import('../lib/recommendations.js');
+const { assignIssueFingerprintIds } = await import('../lib/scoring.js');
+const { derivePlanFingerprint } = await import('../lib/guidance.js');
+const route = await import('../app/api/guide-plan/route.js');
+
+const issues = assignIssueFingerprintIds([
+  { source: 'lighthouse', auditId: 'image-delivery-insight', area: 'Performance', severity: 'warning', message: 'Improve image delivery', items: [{ url: 'https://site.test/hero.jpg' }] },
+  // Template-less per-finding rec (KI-3): AI failure yields a bare fallback.
+  { source: 'lighthouse', auditId: 'lcp-breakdown-insight', area: 'Performance', severity: 'critical', message: 'LCP breakdown' },
+]);
+const recs = buildBaseRecommendations(issues, {});
+const rec = recs.find(r => r.rec_type === 'group');
+const FP = derivePlanFingerprint(rec);
+const PLAN = { evidenceSummary: 'Images can be delivered more efficiently.', steps: [{ title: 'Compress hero image', owner: { action: 'a' }, developer: { action: 'b' } }] };
+
+const MODEL = {
+  ok:       () => Response.json({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(PLAN) }] }),
+  overload: () => new Response(JSON.stringify({ error: { type: 'overloaded_error' } }), { status: 529 }),
+  denied:   () => new Response(JSON.stringify({ error: { type: 'authentication_error' } }), { status: 401 }),
+};
+
+beforeEach(() => {
+  mock.timers.enable({ apis: ['Date'], now: T0 });
+  process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
+  report = { id: 9, slug: 's', url: 'https://site.test/', userId: 'u1', seoData: null };
+  row = { map: {}, leases: {} };
+  aiCalls = 0; writes = []; refusedWrites = 0; leaseHeldElsewhere = false;
+  model = MODEL.ok;
+  for (const m of ['info', 'warn', 'error', 'log']) mock.method(console, m, () => {});
+  globalThis.fetch = async () => { aiCalls++; return model(); };
+});
+afterEach(() => mock.timers.reset());
+
+const advance = ms => mock.timers.setTime(Date.now() + ms);
+async function open(extra = {}) {
+  const res = await route.POST(new Request('https://x/api/guide-plan', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ recFingerprint: rec.fingerprint, reportId: 's', persona: 'owner', ...extra }) }));
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+// ── Transient outage → standard guidance → cooldown → recovery ───────────────
+test('outage: standard guidance is served and cached with a failure marker (usable during the outage)', async () => {
+  model = MODEL.overload;
+  const body = await open();
+  assert.equal(body.plan.planSource, 'static');
+  assert.ok(body.plan.steps.length > 0, 'usable standard guidance');
+  assert.deepEqual({ aiStatus: body.aiStatus, reasonCode: body.reasonCode, retryable: body.retryable }, { aiStatus: 'failed', reasonCode: 'transient:api_529', retryable: true });
+  const e = row.map.owner;
+  assert.equal(e.aiStatus, 'failed');
+  assert.equal(e.planFingerprint, FP, 'cache identity unchanged');
+  assert.equal(Date.parse(e.retryAfter) - T0 >= COOLDOWN_BASE_MS * 0.8, true);
+  assert.ok(!('aiFailure' in body.plan) && !('aiFailure' in e), 'internal fields never leave the server');
+});
+
+test('cooldown: reopening before retryAfter serves the cached standard plan with no AI call', async () => {
+  model = MODEL.overload;
+  await open();
+  const retryAt = Date.parse(row.map.owner.retryAfter);
+  aiCalls = 0; model = MODEL.ok;
+  mock.timers.setTime(retryAt - 1000);
+  const body = await open();
+  assert.equal(aiCalls, 0);
+  assert.equal(body.cached, true);
+  assert.equal(body.aiStatus, 'failed');
+  assert.equal(body.retryAfterSeconds, 1);
+});
+
+test('provider recovery: after the cooldown the next open personalises and replaces the fallback', async () => {
+  model = MODEL.overload;
+  await open();
+  mock.timers.setTime(Date.parse(row.map.owner.retryAfter));
+  model = MODEL.ok; aiCalls = 0;
+  const body = await open();
+  assert.equal(aiCalls, 1);
+  assert.equal(body.plan.planSource, 'ai');
+  assert.equal(body.aiStatus, 'ok');
+  assert.equal(row.map.owner.aiStatus, 'ok');
+  aiCalls = 0;
+  assert.equal((await open()).cached, true);
+  assert.equal(aiCalls, 0, 'personalised plan now served from cache');
+});
+
+test('still failing after the cooldown: attempts grow and the cooldown doubles', async () => {
+  model = MODEL.overload;
+  await open();
+  mock.timers.setTime(Date.parse(row.map.owner.retryAfter));
+  const t1 = Date.now();
+  await open();
+  assert.equal(row.map.owner.attempts, 2);
+  const wait = Date.parse(row.map.owner.retryAfter) - t1;
+  assert.ok(wait >= 2 * COOLDOWN_BASE_MS * 0.8 && wait <= 2 * COOLDOWN_BASE_MS * 1.2, `wait ${wait}`);
+});
+
+test('user Retry skips the cooldown; a second Retry within 30 s does not call the model', async () => {
+  model = MODEL.overload;
+  await open();
+  advance(RETRY_FLOOR_MS);
+  model = MODEL.ok; aiCalls = 0;
+  assert.equal((await open({ retry: true })).aiStatus, 'ok');
+  assert.equal(aiCalls, 1);
+  // Fallback again, then an immediate double Retry.
+  row.map = {}; model = MODEL.overload; await open();
+  aiCalls = 0; advance(RETRY_FLOOR_MS - 5000);
+  const tooSoon = await open({ retry: true });
+  assert.equal(aiCalls, 0);
+  assert.equal(tooSoon.retryAfterSeconds, 5);
+});
+
+// ── Never overwrite personalised guidance ────────────────────────────────────
+test('valid AI guidance is served during an outage and never replaced by a fallback', async () => {
+  await open();
+  assert.equal(row.map.owner.aiStatus, 'ok');
+  model = MODEL.overload; aiCalls = 0;
+  advance(7 * 24 * 3600 * 1000);
+  assert.equal((await open({ retry: true })).plan.planSource, 'ai');
+  assert.equal(aiCalls, 0);
+  assert.equal(row.map.owner.aiStatus, 'ok');
+});
+
+test('race: AI guidance written by another request while this one failed → the fallback write is refused and AI is served', async () => {
+  model = async () => {
+    // Another instance stores personalised guidance while this request's model call fails.
+    row.map.owner = { ...PLAN, planFingerprint: FP, planSource: 'ai', aiStatus: 'ok', platformKey: 'none' };
+    return MODEL.overload();
+  };
+  const body = await open();
+  assert.equal(refusedWrites, 1);
+  assert.equal(body.plan.planSource, 'ai');
+  assert.equal(row.map.owner.aiStatus, 'ok');
+});
+
+// ── Legacy entries (D9) ──────────────────────────────────────────────────────
+test('legacy AI entry (no aiStatus) is served unchanged with no AI call', async () => {
+  row.map.owner = { ...PLAN, planFingerprint: FP, planSource: 'ai', generatedAt: '2026-10-01T00:00:00Z' };
+  const body = await open();
+  assert.equal(aiCalls, 0);
+  assert.equal(body.plan.generatedAt, '2026-10-01T00:00:00Z');
+  assert.equal(writes.length, 0, 'legacy entry not rewritten');
+});
+
+test('legacy static entry: one controlled retry; success personalises', async () => {
+  row.map.owner = { planFingerprint: FP, planSource: 'static', isStatic: true, evidenceSummary: 'Legacy standard', steps: [{ title: 'Legacy step' }] };
+  const body = await open();
+  assert.equal(aiCalls, 1);
+  assert.equal(body.plan.planSource, 'ai');
+});
+
+test('legacy static entry: a failed retry keeps the legacy plan and stops repeated retries', async () => {
+  row.map.owner = { planFingerprint: FP, planSource: 'static', isStatic: true, evidenceSummary: 'Legacy standard', steps: [{ title: 'Legacy step' }] };
+  model = MODEL.overload;
+  const body = await open();
+  assert.equal(body.plan.evidenceSummary, 'Legacy standard', 'usable legacy guidance preserved');
+  assert.equal(row.map.owner.evidenceSummary, 'Legacy standard');
+  assert.equal(row.map.owner.aiStatus, 'failed');
+  aiCalls = 0; advance(60_000);
+  await open();
+  assert.equal(aiCalls, 0, 'cooldown applies after the controlled retry');
+});
+
+// ── Configuration recovery ───────────────────────────────────────────────────
+test('missing API key: standard guidance cached as a config failure; key restored → personalised on next open', async () => {
+  delete process.env.ANTHROPIC_API_KEY;
+  const first = await open();
+  assert.equal(first.reasonCode, 'config:no_api_key');
+  assert.equal(aiCalls, 0);
+  process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
+  advance(1000);
+  const second = await open();
+  assert.equal(aiCalls, 1);
+  assert.equal(second.aiStatus, 'ok');
+});
+
+test('rejected key (401): retried after the config interval, not held indefinitely', async () => {
+  model = MODEL.denied;
+  await open();
+  assert.equal(row.map.owner.failureClass, 'config');
+  aiCalls = 0; model = MODEL.ok;
+  advance(6 * 3600 * 1000 - 1000); await open(); assert.equal(aiCalls, 0);
+  advance(1000); assert.equal((await open()).aiStatus, 'ok'); assert.equal(aiCalls, 1);
+});
+
+test('platform confirmed by the user after personalisation → a fresh plan for that platform', async () => {
+  await open();
+  aiCalls = 0;
+  const body = await open({ userPlatform: { name: 'WordPress', category: 'cms' } });
+  assert.equal(aiCalls, 1);
+  assert.equal(row.map.owner.platformKey, 'user:wordpress');
+  assert.equal(body.aiStatus, 'ok');
+});
+
+// ── Concurrency ──────────────────────────────────────────────────────────────
+test('10 concurrent opens in one instance → one model call, one write, same plan for all', async () => {
+  let release;
+  const gate = new Promise(r => { release = r; });
+  model = async () => { await gate; return MODEL.ok(); };
+  const started = performance.now();
+  const pending = Array.from({ length: 10 }, () => open());
+  await new Promise(r => setImmediate(r));
+  release();
+  const bodies = await Promise.all(pending);
+  // Shared in-process: nobody falls back to polling the cross-instance lease (1 s).
+  assert.ok(performance.now() - started < 800, `requests shared the generation without waiting (${Math.round(performance.now() - started)} ms)`);
+  assert.equal(aiCalls, 1);
+  assert.equal(writes.length, 1);
+  assert.ok(bodies.every(b => b.plan.planSource === 'ai'));
+});
+
+test('another instance holds the lease → this request waits for its result instead of generating', async () => {
+  leaseHeldElsewhere = true;
+  setTimeout(() => { row.map.owner = { ...PLAN, planFingerprint: FP, planSource: 'ai', aiStatus: 'ok', platformKey: 'none' }; }, 50);
+  const body = await open();
+  assert.equal(aiCalls, 0);
+  assert.equal(body.plan.planSource, 'ai');
+});
+
+test('concurrent personas both persist (no read-merge-write loss)', async () => {
+  await Promise.all([open({ persona: 'owner' }), open({ persona: 'developer' }), open({ persona: 'cms-admin' })]);
+  assert.deepEqual(Object.keys(row.map).sort(), ['cms-admin', 'developer', 'owner']);
+});
+
+test('no cache row for this user (public viewer) → no lease wait, plan still returned', async () => {
+  row = null;
+  const started = performance.now();
+  const body = await open();
+  assert.ok(performance.now() - started < 900, 'did not wait for a lease');
+  assert.equal(body.aiStatus, 'ok');
+});
+
+test('bare fallback (no standard template) is not cached and releases the lease', async () => {
+  const findingRec = recs.find(r => r.fingerprint === 'lh:lcp-breakdown-insight');
+  assert.equal(findingRec?.rec_type, 'finding');
+  model = MODEL.overload;
+  const res = await route.POST(new Request('https://x/api/guide-plan', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ recFingerprint: findingRec.fingerprint, reportId: 's', persona: 'owner' }) }));
+  const body = await res.json();
+  assert.equal(body.fallback, true);
+  assert.equal(body.reasonCode, 'transient:api_529');
+  assert.deepEqual(row.leases, {});
+});
