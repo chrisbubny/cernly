@@ -212,8 +212,15 @@ Owner decision D2, 2026-11-29.
   is generated and every consumer shows "None of the four assessment categories could be
   completed…". A stored assessment on such a report (older scans) is not displayed. Reports
   without per-category statuses are never treated as "nothing assessed".
+- **Action Plan amendment (owner, 2026-11-30):** when `noCategoryCompleted()` is true the
+  Action Plan is **unavailable**, in the report and the PDF alike: no "Action plan is ready"
+  banner, no task-count badge, no "No critical issues found", no stored recommendations, no
+  next-step sequence and no finding-based Ask suggestions. The unavailable state explains that
+  insufficient data was collected and offers the existing Re-scan entry point (PDF: "Run a new
+  scan"). Partial scans and reports without statuses keep their Action Plan unchanged.
 - **Not decided here:** whether such scans are saved or counted (KI-29).
-- **Modules:** `lib/coverage-copy.js`, `lib/analyzers/ai.js`, `ReportClient.js`, PDF `CoverPage.js`.
+- **Modules:** `lib/coverage-copy.js`, `lib/analyzers/ai.js`, `ReportClient.js`, PDF `CoverPage.js`,
+  `ActionPlanPage.js`, `NextStepsPage.js`.
 - **Enforced by:** `coverage-copy.test.mjs`, `lib/__tests__/stage2`, `pdf-render-parity`,
   browser `report-ui.spec.mjs` (Coverage limitations).
 
