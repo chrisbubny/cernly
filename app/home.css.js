@@ -82,7 +82,8 @@ button { cursor: pointer }
 /* Hero */
 .hero-outer { padding: 16px 16px 0 }
 .hero { position: relative; border-radius: 26px; padding: 124px 24px 0; overflow: hidden;
-  background: linear-gradient(460deg, #6d31f4, #28a8d0) }
+  background: linear-gradient(118deg, #6d31f4 0%, #28a8d0 50%, #3013a9 100%); background-size: 200% 200%;
+  animation: gradient-shift 15s ease alternate infinite }
 .orb { position: absolute; border-radius: 50%; filter: blur(10px); pointer-events: none }
 .orb.a { width: 640px; height: 640px; left: -200px; top: -180px; background: radial-gradient(circle, rgba(124,92,255,.55), transparent 65%); animation: driftA 14s ease-in-out infinite }
 .orb.b { width: 700px; height: 700px; right: -220px; top: 60px; background: radial-gradient(circle, rgba(46,86,235,.6), transparent 65%); animation: driftB 18s ease-in-out infinite }
@@ -301,6 +302,7 @@ button { cursor: pointer }
 .toast.show { opacity: 1; transform: translate(-50%, 0) }
 
 @keyframes heroShift { 0%, 100% { background-position: 0% 50% } 50% { background-position: 100% 50% } }
+@keyframes gradient-shift { 0% { background-position: 0% 50% } 50% { background-position: 100% 50% } 100% { background-position: 0% 50% } }
 @keyframes driftA { 0%, 100% { transform: translate(0,0) scale(1) } 50% { transform: translate(160px,90px) scale(1.15) } }
 @keyframes driftB { 0%, 100% { transform: translate(0,0) scale(1) } 50% { transform: translate(-180px,60px) scale(.9) } }
 @keyframes driftC { 0%, 100% { transform: translate(0,0) scale(1) } 50% { transform: translate(-120px,-110px) scale(1.2) } }
