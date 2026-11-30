@@ -21,6 +21,7 @@ const INFLIGHT = new Map();
 const LEASE_MS = 30 * 1000;
 const LEASE_POLL_MS = 1000;
 import { authorizeReport } from '@/lib/report-access';
+import { safeErrorSummary } from '@/lib/ai-log-safety';
 
 // 'cms-admin' is the canonical value the frontend sends; 'cms' is a legacy alias
 const VALID_PERSONAS = new Set(['owner', 'cms-admin', 'cms', 'developer']);
