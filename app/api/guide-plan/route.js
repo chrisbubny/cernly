@@ -1,5 +1,6 @@
 import { getDetectedPlatform } from '@/lib/platform';
 import { NextResponse } from 'next/server';
+import { randomUUID } from 'crypto';
 import { auth }         from '@clerk/nextjs/server';
 import {
   ensureGuidanceColumns,
@@ -163,10 +164,14 @@ export async function POST(request) {
 
   // Lease operations (lib/store.js). claim → 'claimed' | 'held' | 'no_row' | 'error'.
   // 'error' is a failed DB operation and is NEVER permission to generate.
+  // Ownership is enforced in PostgreSQL by this per-request token: release and cache
+  // writes only take effect while it still owns the lease, so a request whose lease
+  // expired and was taken over cannot clear or overwrite the new holder's lease.
+  const leaseToken = randomUUID();
   let leaseState = null;
   const claim = async () => {
     try {
-      return await claimGuidanceGeneration(...cacheArgs, new Date(Date.now() + LEASE_MS).toISOString());
+      return await claimGuidanceGeneration(...cacheArgs, new Date(Date.now() + LEASE_MS).toISOString(), leaseToken);
     } catch (e) {
       console.error(`[guide-plan] lease claim failed | rec: ${recFingerprint} | ${safeErrorSummary(e)}`);
       return 'error';
@@ -176,7 +181,7 @@ export async function POST(request) {
   // lease then expires on its own after LEASE_MS.
   const release = async () => {
     if (leaseState !== 'claimed') return;
-    try { await releaseGuidanceGeneration(...cacheArgs); leaseState = 'released'; }
+    try { await releaseGuidanceGeneration(...cacheArgs, leaseToken); leaseState = 'released'; }
     catch (e) { console.error(`[guide-plan] lease release failed (expires in ${LEASE_MS / 1000}s) | rec: ${recFingerprint} | ${safeErrorSummary(e)}`); }
   };
 
@@ -289,12 +294,15 @@ export async function POST(request) {
 
     let written = false;
     try {
-      written = await setGuidancePlanEntry(...cacheArgs, newEntry, { planFingerprint: currentFp, protectAi: failed });
+      written = await setGuidancePlanEntry(...cacheArgs, newEntry, { planFingerprint: currentFp, protectAi: failed, leaseToken });
     } catch (e) {
       console.error(`[guide-plan] failed to cache plan | rec: ${recFingerprint} | ${safeErrorSummary(e)}`);
-      await release();
     }
-    if (failed && !written && leaseState === 'claimed') {
+    // A refused write (protected AI entry, or the lease was taken over) leaves the
+    // lease in place; release it if still ours so waiters do not sit out the expiry.
+    const heldLease = leaseState === 'claimed';
+    if (!written) await release();
+    if (failed && !written && heldLease) {
       // Refused: personalized guidance for this fingerprint was written meanwhile. Serve it.
       const fresh = (await getGuidancePlan(recFingerprint, userId, report.id).catch(() => null))?.plan?.[personaKey];
       if (isValidAiEntry(fresh) && fresh.planFingerprint === currentFp) {

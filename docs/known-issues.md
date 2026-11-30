@@ -44,11 +44,13 @@ repository) was fixed by removing the endpoint — security PR #11
 through `npm run migrate` only; migration 005 now owns the two columns the endpoint
 used to add. The old value remains in git history and must be treated as exposed:
 rotation and log review are outside the repository (see PR #11). Guarded by
-`admin-migrate-removed`.
+`http-migration-endpoints-removed` and, on real PostgreSQL, `migrate-db`.
 
-| ID | P | Issue | Verified by |
-|---|---|---|---|
-| KI-34 | P2 | `GET /api/init-db` is an HTTP DDL endpoint (`CREATE TABLE`/`ALTER TABLE`) protected only by `INIT_DB_SECRET` passed in the query string (so it reaches access logs), and on failure returns raw `err.message` and `err.code` to the caller. No hardcoded secret. Not changed by the KI-30 fix (narrow scope) — recommended follow-up: remove it in favour of `npm run migrate`, or at minimum move the secret to a header and return a fixed error code. | `app/api/init-db/route.js` l.9–12, l.105 |
+KI-34 (`GET /api/init-db`: HTTP DDL behind a query-string secret, raw DB errors
+returned) was fixed in the same PR by removing the endpoint. Migration
+`000_baseline_schema` now creates everything it did, so `npm run migrate` alone
+initialises a fresh database (production order and steps:
+`docs/runbooks/production-migrations.md`).
 
 ## Product and contract discrepancies
 
