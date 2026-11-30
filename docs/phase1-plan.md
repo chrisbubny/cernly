@@ -101,6 +101,26 @@ KI-16, KI-17, KI-18 (D6) and KI-24: see
 [step2-ai-reliability-plan.md](step2-ai-reliability-plan.md). Three PRs: errors and
 logging → transient-failure cooldown → allowance release ⚠.
 
+## Next architectural milestone — not started (gated on the stabilization release)
+
+Owner decision 2026-11-30: do not begin until the security release (#11) and the
+stabilization stack (#12, #6–#10) are merged, deployed and verified in production.
+
+The original problem is **still unresolved**: the LCP breakdown finding reaches Guided
+Fix with no instructions (KI-3/KI-4/KI-6; `guided-fix.spec` reproduction). The milestone
+is, in order: finding catalog → evidence preservation → recommendation eligibility →
+deterministic guidance → verification criteria (detailed below as old steps 2–6).
+
+Inputs recorded during release QA (2026-11-30), for this milestone, not fixed now:
+- `validatePlan` checks AI guidance only against `rec.evidence`. Measured values that
+  live in `supporting_findings` (e.g. image savings) are rejected as "invented", so a
+  rec with `evidence: null` can never be personalised with its own measurements.
+- A nothing-assessed scan still shows "Your Action plan is ready" and generic Ask
+  suggestions (e.g. LCP) above the D2 banner (screenshot 8 of the QA set; relates to
+  KI-29).
+- The no-template Fix step says actions "are shown below" and then that none were
+  captured, with Continue enabled (KI-3, KI-4, KI-6).
+
 ## Subsequent steps — each a separate reviewed change
 
 Order per the owner: catalog definition → evidence extraction → recommendation
