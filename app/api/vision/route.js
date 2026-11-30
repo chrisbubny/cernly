@@ -3,6 +3,7 @@ import { auth } from '@clerk/nextjs/server';
 import { runVisionAnalysis } from '@/lib/analyzers/vision';
 import { updateReportAnnotations } from '@/lib/store';
 import { authorizeReport } from '@/lib/report-access';
+import { safeErrorSummary } from '@/lib/ai-log-safety';
 
 // Allow up to 60 s — vision takes image prep (~1s) + Claude vision (~30s)
 export const maxDuration = 60;
@@ -63,7 +64,7 @@ export async function POST(request) {
     imageBase64,
     imageMediaType,
   }).catch((e) => {
-    console.error('[/api/vision] runVisionAnalysis threw:', e.message);
+    console.error(`[/api/vision] runVisionAnalysis threw: ${safeErrorSummary(e)}`);
     return null;
   });
 
@@ -76,7 +77,7 @@ export async function POST(request) {
   try {
     saved = await updateReportAnnotations(report.id, uxAnnotations, userId);
   } catch (e) {
-    console.error('[/api/vision] DB update failed:', e.message);
+    console.error(`[/api/vision] DB update failed: ${safeErrorSummary(e)}`);
     return NextResponse.json({ error: 'Annotations could not be saved. Please try again.' }, { status: 503 });
   }
   if (!saved) return NextResponse.json({ error: 'Report access is no longer available.' }, { status: 403 });

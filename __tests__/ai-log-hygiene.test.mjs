@@ -6,6 +6,8 @@
 //   SENT_OUT  — inside model output (unparseable, truncated, invalid, wrong shape)
 //   SENT_PROV — inside a provider error body (`error.message`)
 //   SENT_NET  — inside a network error message
+//   SENT_EXC  — inside an exception message (DB driver errors, unexpected throws
+//               reaching the Ask route's outer catch)
 // All console output and every returned object are scanned for the sentinels.
 //
 // Callers: app/api/ask/route.js POST · lib/guidance.js generateGuidancePlan ·
@@ -16,14 +18,19 @@ import assert from 'node:assert/strict';
 import sharp from 'sharp';
 
 const SENT_OUT = 'SENTINEL-MODEL-OUTPUT-7f3a', SENT_PROV = 'SENTINEL-PROVIDER-TEXT-91c2', SENT_NET = 'SENTINEL-NETWORK-55d0';
+const SENT_EXC = 'SENTINEL-EXCEPTION-MESSAGE-c4e8';
 const KEY = 'sk-test-SENTINEL-KEY-0b1d';
-const SENTINELS = [SENT_OUT, SENT_PROV, SENT_NET, KEY];
+const SENTINELS = [SENT_OUT, SENT_PROV, SENT_NET, SENT_EXC, KEY];
 
 mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'owner' }) } });
 let report;
+let storeFault = {};   // name → Error to throw from that store function
+const maybeThrow = name => { if (storeFault[name]) throw storeFault[name]; };
 mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   getReportBySlug: async () => structuredClone(report), getReport: async () => structuredClone(report),
-  getRecommendationsByReport: async () => [], releaseAskSlot: async () => true, reserveAskSlot: async () => ({ allowed: true, count: 1, limit: 100 }),
+  getRecommendationsByReport: async () => { maybeThrow('getRecommendationsByReport'); return []; },
+  reserveAskSlot: async () => { maybeThrow('reserveAskSlot'); return { allowed: true, count: 1, limit: 100 }; },
+  releaseAskSlot: async () => true,
 } });
 const { POST: askPOST } = await import('../app/api/ask/route.js');
 const { generateGuidancePlan } = await import('../lib/guidance.js');
@@ -52,6 +59,7 @@ beforeEach(() => {
   process.env.ANTHROPIC_API_KEY = KEY;
   for (const m of ['log', 'info', 'warn', 'error', 'debug']) mock.method(console, m, (...a) => logs.push(a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')));
   report = { id: 1, slug: 's', userId: 'owner', url: 'https://site.test/', scores: { performance: 50 }, issues: [] };
+  storeFault = {};
 });
 
 function assertClean(label, returned) {
@@ -127,4 +135,40 @@ test('diagnostic metadata is preserved: status and error type are still logged',
   globalThis.fetch = SCRIPTS['unparseable output'];
   await CALLERS.Assessment();
   assert.ok(logs.some(l => /ai_parse_failed .*raw_chars=\d+/.test(l)), 'assessment logs raw length');
+});
+
+// ── Exception paths: messages of thrown errors never reach the log ────────────
+// A pg error message can quote row values; a JSON.parse message quotes its input;
+// an unexpected throw can carry anything. Only class name and system code are logged.
+const okModel = text('fine answer');
+const pgError = () => Object.assign(new Error(`invalid input syntax for type uuid: "${SENT_EXC}"`), { code: '22P02' });
+
+test('Ask · outer catch: an unexpected exception logs class/code only, never its message', async () => {
+  // A rejection whose `name` getter throws escapes the per-model catch and reaches
+  // the route's outer catch — the precise path that used to log `message=${e.message}`.
+  globalThis.fetch = async () => { throw { get name() { throw new SyntaxError(`Unexpected token in JSON: ${SENT_EXC} ${SENT_OUT}`); } }; };
+  const returned = await CALLERS['Ask route']();
+  assert.ok(logs.some(l => /unexpected outer error: SyntaxError\b/.test(l)), 'outer catch reached and logged its class');
+  assertClean('Ask outer catch', returned);
+});
+
+test('Ask · quota DB error (fail-open path): driver message not logged, code kept', async () => {
+  globalThis.fetch = okModel;
+  storeFault.reserveAskSlot = pgError();
+  const returned = await CALLERS['Ask route']();
+  assert.ok(logs.some(l => /reserveAskSlot DB error .*Error code=22P02/.test(l)), 'class + code logged');
+  assertClean('Ask reserveAskSlot error', returned);
+});
+
+test('Ask · recommendations DB error during context build: driver message not logged', async () => {
+  globalThis.fetch = okModel;
+  storeFault.getRecommendationsByReport = pgError();
+  const returned = await CALLERS['Ask route']();
+  assert.ok(logs.some(l => /getRecommendationsByReport failed: Error code=22P02/.test(l)), 'class + code logged');
+  assertClean('Ask getRecommendationsByReport error', returned);
+});
+
+test('control: the exception sentinel is detected when a message is logged', () => {
+  logs.push(`[Ask API] unexpected outer error: SyntaxError message=${SENT_EXC}`);
+  assert.throws(() => assertClean('control', null), /leaked/);
 });

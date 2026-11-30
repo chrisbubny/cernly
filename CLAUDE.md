@@ -103,8 +103,9 @@ ensureGuidanceColumns()
 - `002_create_ask_usage` — creates `ask_usage (user_id, month, ask_count)` table for Ask Cernly quota; uses `CREATE TABLE IF NOT EXISTS` so it is safe to run even if the table was previously created by runtime code
 - `003_add_rec_type_column` — `recommendations.rec_type` (`'group' | 'finding'`, default `'group'`). Required by `saveRecommendations`; nothing adds it at runtime
 - `004_create_site_preferences` — user-confirmed platform overrides per site
+- `005_add_report_insight_columns` — `reports.ai_insights`, `reports.ux_annotations` (JSONB). Previously added only by the removed `/api/admin/migrate` endpoint; a no-op where they already exist
 
-Production application of 003/004 is **unverified** in this document — check `schema_migrations`.
+Production application of 003–005 is **unverified** in this document — check `schema_migrations`.
 
 **⚠️ Migrations are NOT run automatically on DigitalOcean deploy.**
 
@@ -130,6 +131,8 @@ There is no `.do/app.yaml` pre-deploy hook, no `prestart` npm hook, and DigitalO
    ```
 
 **Never assume a committed migration has been applied to production.** Always verify via `schema_migrations` after running.
+
+**No HTTP migration endpoints.** Schema changes go through `npm run migrate` only. The former `GET /api/admin/migrate` route (hardcoded secret in a public repository, DDL over HTTP) was removed (KI-30); `__tests__/admin-migrate-removed.test.mjs` guards against its return and against literal secrets in API routes. `app/api/init-db` is still an env-secret-protected HTTP DDL endpoint — see KI-34.
 
 ### Key tables and columns
 
@@ -302,7 +305,7 @@ This field is returned to the browser and visible in DevTools. Every value is a 
 - `lastFailure` — `empty_content` | `status_<n>` | `timeout` | `network_error`.
 - **Never include** in `_debug` (or in `/api/guide-plan`'s `reason`, which is a fixed code too): error messages, provider error bodies, DB errors, SQL, prompt text, model output, credentials, stack traces or PII.
 
-**Logs from AI callers** (`lib/ai-log-safety.js`): status, error type, model, tokens, durations, lengths, stop_reason, block types, error class and system code. Never provider error bodies or messages, model output (including `JSON.parse` error text, which quotes its input), prompt text or keys. Internal (non-provider) exception messages may go to server logs, tagged with `reqId`.
+**Logs from AI callers** (`lib/ai-log-safety.js`): status, error type, model, tokens, durations, lengths, stop_reason, block types, error class and system code. Never provider error bodies or messages, model output (including `JSON.parse` error text, which quotes its input), prompt text or keys. Exception messages are not logged on AI routes (`/api/ask`, `/api/guide-plan`, `/api/vision`), even internal ones: a DB driver message can quote row values, a `JSON.parse` message quotes model output, and an outer catch can see anything — log `safeErrorSummary(e)` (class name + system code) tagged with `reqId`. Enforced by `ai-log-hygiene` (exception-path cases).
 
 If the `_debug` field ever needs to expose more context for production diagnosis, route that detail to server logs only (tagged with `reqId`) and keep `_debug` minimal.
 
