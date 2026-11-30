@@ -99,6 +99,7 @@ ensureGuidanceColumns()
 `scripts/migrate.js` — custom migration runner. Tracks applied migrations in a `schema_migrations` table.
 
 **Current migrations:**
+- `000_baseline_schema` — everything `db/schema.sql`, the removed `/api/init-db` and the runtime `ensure*()` functions create; the runner alone initialises a fresh database (no-op on existing ones)
 - `001_add_site_type_ux_columns` — adds `site_type`, `ux_score`, `ux_insights`; backfills from old JSONB
 - `002_create_ask_usage` — creates `ask_usage (user_id, month, ask_count)` table for Ask Cernly quota; uses `CREATE TABLE IF NOT EXISTS` so it is safe to run even if the table was previously created by runtime code
 - `003_add_rec_type_column` — `recommendations.rec_type` (`'group' | 'finding'`, default `'group'`)
@@ -130,7 +131,7 @@ There is no `.do/app.yaml` pre-deploy hook, no `prestart` npm hook, and DigitalO
 
 **Never assume a committed migration has been applied to production.** Always verify via `schema_migrations` after running.
 
-**No HTTP migration endpoints.** Schema changes go through `npm run migrate` only. The former `GET /api/admin/migrate` route (hardcoded secret in a public repository, DDL over HTTP) was removed (KI-30); `__tests__/admin-migrate-removed.test.mjs` guards against its return and against literal secrets in API routes. `app/api/init-db` is still an env-secret-protected HTTP DDL endpoint — see KI-34.
+**No HTTP schema endpoints.** Schema changes go through `npm run migrate` only. `GET /api/admin/migrate` (hardcoded secret in a public repository, KI-30) and `GET /api/init-db` (query-string secret, raw DB errors, KI-34) were removed. The runner sets `lock_timeout = 5s` and verifies the final schema (`REQUIRED_SCHEMA`). Guards: `__tests__/http-migration-endpoints-removed.test.mjs`; real PostgreSQL fresh/upgrade test: `__tests__/migrate-db.mjs`. Production order and exact steps: [docs/runbooks/production-migrations.md](docs/runbooks/production-migrations.md) — additive migrations run **before** the deploy.
 
 ### Key tables and columns
 
