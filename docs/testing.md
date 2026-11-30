@@ -10,7 +10,7 @@ is broken or fixed. The decision behind it is ADR-018.
 | `npm test` | Every test file under `__tests__/` and `lib/__tests__/`, with the fixed environment below, compared test-by-test with `__tests__/known-failures.json` |
 | `npm test -- guidance ask` | Only files whose path contains a filter |
 | `npm test -- --json` | Machine-readable results |
-| `npm test -- --with-db` | Also runs the real-PostgreSQL files `ask-quota-integration.mjs` and `guidance-cache-db.mjs` (**never** production; `guidance-cache-db` refuses any non-local host). Local setup: [Local PostgreSQL](#local-postgresql) |
+| `npm test -- --with-db` | Also runs the real-PostgreSQL files `ask-quota-integration.mjs`, `guidance-cache-db.mjs` and `migrate-db.mjs` (`NEEDS_DB` in `scripts/run-tests.mjs`). Local databases only — each refuses a non-localhost host; **never** point it at production. Local setup: [Local PostgreSQL](#local-postgresql). **Release requirement** — see [Database-backed tests](#database-backed-tests-release-requirement) |
 | `npm run test:browser` | **Required.** Playwright suite in `__tests__/browser/` against the bundled production `ReportClient`. Fails if the browser is unavailable, if any test fails, or if any test is skipped (each skipped test is listed by name). See [Browser tests](#browser-tests) |
 | `npm run test:browser -- guided-fix` | Only matching spec files/titles. `-- --allow-skipped` reports skips without failing (local iteration only) |
 | `npm run test:all` | `npm test && npm run test:browser` — the full required run before completion |
@@ -94,11 +94,9 @@ openssl req -new -x509 -days 2 -nodes -subj '/CN=localhost' -keyout $D/server.ke
 pg_ctl -D $D/data -l $D/pg.log -o "-p 54329 -k $D -c listen_addresses=localhost -c ssl=on \
   -c ssl_cert_file=$D/server.crt -c ssl_key_file=$D/server.key -c max_connections=250" start
 psql "host=localhost port=54329 user=postgres sslmode=require" -c 'create database defaultdb'
-psql "host=localhost port=54329 user=postgres dbname=defaultdb sslmode=require" -c 'create schema app'
-PGOPTIONS=--search_path=app psql "…dbname=defaultdb sslmode=require" -f db/schema.sql
 export DATABASE_URL=postgres://postgres@localhost:54329/defaultdb
-node --import ./lib/__tests__/alias-loader.mjs -e "const s=await import('./lib/store.js'); for (const f of ['ensureSlugColumn','ensurePublicColumn','ensureAssessmentColumns','ensureRecommendationsTable','ensureWorkItemsTable','ensureGuidanceColumns']) await s[f]?.(); process.exit(0)"
-npm run migrate && npm test -- --with-db
+npm run migrate          # creates schema app and everything in it (000_baseline_schema … 005)
+npm test -- --with-db
 ```
 
 `max_connections=250` because `ask-quota-integration` opens 125 connections.
@@ -152,8 +150,30 @@ style *is* the state (the tab bar marks the active tab only by `font-weight: 800
 | Findings / recommendations / Action Plan | `finding-rec-architecture`, `group-key-regression`, `fixcard-rec-matching`, `action-plan-category-pills`, `enrichment-evidence-regression`, `action-plan-dedup`, `lib/__tests__/recommendations`, `items-persistence`, `lib/__tests__/milestone1` (incl. KI-27) · browser: `report-ui` |
 | Guided Fix / guidance | `lib/__tests__/guidance-cache` (policy), `guidance-cache-route` (KI-16 lifecycle, D9, concurrency), `guidance-cache-db` (SQL on real PostgreSQL), `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `work-items-progress-contract` (KI-26), `investigations/lcp-breakdown-repro` (characterization) · browser: `guided-fix` |
 | Ask | `ask-api-resilience` (incl. KI-17 `_debug` contract), `ai-log-hygiene` (all AI callers: no model output, provider text or key in logs/returns), `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (quota, KI-18) · browser: `guided-fix`, `report-ui` (drawer) |
-| Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits), `admin-migrate-removed` (no HTTP migration endpoint or literal route secrets; migration 005 — KI-30) · browser: `report-ui` (verification banner) |
+| Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits), `http-migration-endpoints-removed` (no HTTP schema endpoints, DDL in routes or literal route secrets; migrations 000/005 — KI-30, KI-34) · DB: `migrate-db` (runner initialises a fresh database and upgrades a production-shaped one to the identical structure; lock timeout) · browser: `report-ui` (verification banner) |
 | Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection`, `ai-summary-token-budget`, `coverage-copy` (D2), `lib/__tests__/stage2` · PDF: `pdf-render-parity` · browser: `report-ui` (Coverage limitations) |
 | PDF | `pdf-phase1`, `pdf-phase3-fixes`, `pdf-render-parity`, `pdf-route-evidence` |
 | Tooling | `diagnose-guidance-script.test.mjs` · browser harness: `__tests__/browser/` (`npm run test:browser`) |
 | Real DB (opt-in) | `ask-quota-integration` |
+
+## Database-backed tests (release requirement)
+
+Mocked tests cannot show SQL behaviour: atomicity, row locks, `ON CONFLICT`, JSONB
+operators, NULL semantics, constraint and lock behaviour. Every release that changes
+any of the following must pass `npm test -- --with-db` against a local PostgreSQL
+**before review**, and the PR must quote its summary line:
+
+- persistence (`lib/store.js` queries, JSONB shapes stored in existing columns)
+- quota and allowance (`ask_usage`, reservations, releases)
+- caching (guidance cache entries, leases)
+- concurrency (anything relying on row locks, advisory locks or conditional UPDATEs)
+- schema (`scripts/migrate.js`)
+
+A change in these areas also needs a database-backed regression test of its own (a
+file matched by `NEEDS_DB`), not only a mocked one. Database-backed passes still do
+not establish production state; they run locally and in no CI.
+
+Local database: any PostgreSQL >= 14 on localhost.
+`DATABASE_URL=postgres://...@localhost:<port>/defaultdb npm run migrate` creates schema
+`app` and everything in it (migration `000_baseline_schema`); no app request or HTTP
+endpoint is needed.
