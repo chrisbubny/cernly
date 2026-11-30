@@ -162,10 +162,18 @@ Plan shape: `{ planFingerprint, generatedAt, evidenceSummary, steps[{ id, title,
     fails, the legacy plan content is kept and marked.
   - **Personalised entries** are regenerated only when the platform they were tailored to has
     changed (`platformKey`; legacy AI entries without one are served as before).
-- **Leases:** `guidance_plan.__generating[personaKey]` (ISO expiry). Keys starting with `__`
-  are never plans; a write releases only its own lease. `claimGuidanceGeneration` returns
+- **Leases:** `guidance_plan.__generating[personaKey] = { until, token }`. Keys starting
+  with `__` are never plans. `claimGuidanceGeneration(…, until, token)` returns
   `'claimed' | 'held' | 'no_row'` and throws on DB errors; `getGuidancePlan` returns `null`
   only for a missing row and throws on DB errors.
+- **Ownership** is enforced in the SQL, not in request state: each request claims with its
+  own random token; `releaseGuidanceGeneration(…, token)` and `setGuidancePlanEntry(…,
+  { leaseToken })` take effect only while that token is the persona's current lease
+  (expired-but-not-taken-over still counts). A request whose lease expired and was taken
+  over can neither clear the new lease nor write the entry; it serves its plan uncached.
+  A refused write releases the caller's own lease so waiters need not sit out the expiry.
+  Pre-token leases (plain ISO strings) are honoured until they expire and cannot be
+  released by token.
 - **What's never cached:** bare fallbacks, and AI output that was truncated or failed parsing
   or validation (only the standard plan, with its marker, is).
 
