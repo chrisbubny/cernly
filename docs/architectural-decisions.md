@@ -215,12 +215,13 @@ Owner decision D2, 2026-11-29.
 - **Action Plan amendment (owner, 2026-11-30):** when `noCategoryCompleted()` is true the
   Action Plan is **unavailable**, in the report and the PDF alike: no "Action plan is ready"
   banner, no task-count badge, no "No critical issues found", no stored recommendations, no
-  next-step sequence and no finding-based Ask suggestions. The unavailable state explains that
+  next-step sequence, no "Action Plan #n" references on PDF findings and no finding-based Ask
+  suggestions. The unavailable state explains that
   insufficient data was collected and offers the existing Re-scan entry point (PDF: "Run a new
   scan"). Partial scans and reports without statuses keep their Action Plan unchanged.
 - **Not decided here:** whether such scans are saved or counted (KI-29).
 - **Modules:** `lib/coverage-copy.js`, `lib/analyzers/ai.js`, `ReportClient.js`, PDF `CoverPage.js`,
-  `ActionPlanPage.js`, `NextStepsPage.js`.
+  `ActionPlanPage.js`, `NextStepsPage.js`, `FindingsPage.js` (cross-references only).
 - **Enforced by:** `coverage-copy.test.mjs`, `lib/__tests__/stage2`, `pdf-render-parity`,
   browser `report-ui.spec.mjs` (Coverage limitations).
 
