@@ -150,3 +150,42 @@ test.describe("Overview next-best-step card (Cernly's Take impact text)", () => 
     expect(errors).toEqual([]);
   });
 });
+
+// ── D2: coverage-limitations copy (lib/coverage-copy.js) ──────────────────────
+test.describe('Coverage limitations (D2)', () => {
+  const KEYS = ['performance', 'seo', 'security', 'accessibility'];
+  const statusesFailing = failed => Object.fromEntries(KEYS.map(k => [k, failed.includes(k) ? { status: 'failed', score: null } : { status: 'completed', score: 70 }]));
+  const assessmentWith = failed => ({ headline: 'A confident verdict', summary: 'Everything was measured.',
+    top_opportunity: { title: 'Top', rationale: 'x', recommendation_fingerprints: [] }, strengths: [], concerns: [], next_steps: [],
+    confidence: { level: 'medium', explanation: '' },
+    coverage: { audits_ran: KEYS.filter(k => !failed.includes(k)), audits_failed: failed, limitations: 'stored legacy text' } });
+
+  test('partial scan banner uses canonical labels and list formatting', async ({ page }) => {
+    const failed = ['performance', 'seo', 'accessibility'];
+    const report = { ...fixture().report, auditStatuses: statusesFailing(failed), assessmentStatus: 'completed', assessment: assessmentWith(failed) };
+    await openReport(page, { report });
+    // Same shared sentence in the assessment banner and under the score tiles.
+    await expect(page.getByText('Performance, SEO and Accessibility could not be assessed during this scan. Results for these categories are unavailable.')).toHaveCount(2);
+    await expect(page.getByText(/\bSeo\b/)).toHaveCount(0);
+    await expect(page.getByText('stored legacy text')).toHaveCount(0);
+  });
+
+  test('nothing assessed: the overview states it and does not present a stored assessment as completed', async ({ page }) => {
+    const errors = []; page.on('pageerror', e => errors.push(e.message));
+    const report = { ...fixture().report, auditStatuses: statusesFailing(KEYS), scores: { performance: null, seo: null, security: null, accessibility: null },
+      issues: [], recommendations: [], assessmentStatus: 'completed', assessment: assessmentWith(KEYS) };
+    await openReport(page, { report });
+    await expect(page.getByText('This scan could not assess your website.')).toBeVisible();
+    await expect(page.getByRole('status').getByText('None of the four assessment categories could be completed. This scan does not contain sufficient data to assess your website.')).toBeVisible();
+    await expect(page.getByText(/Some checks couldn.t be completed\. None of the four assessment categories could be completed\./)).toBeVisible();
+    await expect(page.getByText('A confident verdict')).toHaveCount(0);
+    await expect(page.getByText(/CERNLY.S TAKE/)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('older report without per-category statuses is not shown as "nothing assessed"', async ({ page }) => {
+    const report = { ...fixture().report, auditStatuses: undefined };
+    await openReport(page, { report });
+    await expect(page.getByText('This scan could not assess your website.')).toHaveCount(0);
+  });
+});

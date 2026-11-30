@@ -119,5 +119,29 @@ async function pages(report) {
   ok('aiSummary fallback: shown on full scans, withheld and disclosed on partial scans');
 }
 
+{
+  // D2 copy (lib/coverage-copy.js) on the PDF cover.
+  const failedAs = keys => Object.fromEntries(['performance', 'seo', 'security', 'accessibility']
+    .map(k => [k, keys.includes(k) ? { status: 'failed', score: null } : { status: 'completed', score: 80 }]));
+  const scoresFor = keys => Object.fromEntries(['performance', 'seo', 'security', 'accessibility']
+    .map(k => [k, keys.includes(k) ? null : 80]));
+  const one = await pages(fixtures.fixtureFailedLighthouse);
+  assert.match(one[0], /Performance could not be assessed during this scan\. Results for this category are unavailable\./);
+  const three = ['performance', 'seo', 'accessibility'];
+  const p3 = await pages({ ...fixtures.fixtureFailedLighthouse, auditStatuses: failedAs(three), scores: scoresFor(three) });
+  assert.match(p3[0], /Performance, SEO and Accessibility could not be assessed during this scan\. Results for these categories are unavailable\./);
+  assert.doesNotMatch(p3[0], / and SEO and /);
+  const all = ['performance', 'seo', 'security', 'accessibility'];
+  const p4 = await pages({ ...fixtures.fixtureFailedLighthouse, auditStatuses: failedAs(all), scores: scoresFor(all),
+    assessment: { headline: 'Your site is in great shape', summary: 'Everything looks healthy.', strengths: [{ finding: 'Solid foundations.' }], concerns: [], top_opportunity: { title: 'Keep it up', rationale: 'x' } },
+    aiSummary: 'Analysis complete. Review the issues below for recommendations.' });
+  assert.match(p4[0], /NOT ASSESSED/);
+  assert.match(p4[0], /None of the four assessment categories could be completed\. This scan does not contain sufficient data to assess your website\./);
+  for (const stale of [/great shape/, /Everything looks healthy/, /Solid foundations/, /Keep it up/, /Analysis complete/, /PARTIAL ANALYSIS/]) {
+    assert.doesNotMatch(p4[0], stale, `nothing assessed: ${stale} must not render`);
+  }
+  ok('coverage copy (D2): 1, 3 and 4 unavailable categories; nothing-assessed cover shows no narrative');
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\npdf-render-parity: ${passed} checks passed.`);

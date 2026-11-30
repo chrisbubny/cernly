@@ -56,6 +56,8 @@ Related: [findings-and-recommendations.md](findings-and-recommendations.md) · [
 11. Stage 2: runAssessment()  ← awaited synchronously (~4–6 s additional latency)
     └─ Runs AFTER saveRecommendations so top_opportunity fingerprints reference
        confirmed DB entries. assessment_status: 'completed' | 'failed' | null
+       When no category completed, neither AI call is made (ADR-023); the summary is the
+       shared nothing-assessed sentence and assessment_status is 'failed' (KI-29).
 12. Return { scores, issues, recommendations, reportId, reportSlug, assessment, ... }
 ```
 

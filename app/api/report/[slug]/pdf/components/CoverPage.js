@@ -20,6 +20,7 @@ import {
   catAccent,
 } from './styles.js';
 import { filterAssessmentForDisplay, getUnavailableCategories } from '../../../../../../lib/assessment-filter.js';
+import { coverageLimitations, ALL_CATEGORIES_UNAVAILABLE, CATEGORY_KEYS, CATEGORY_LABELS } from '../../../../../../lib/coverage-copy';
 
 /** Four canonical score categories — matches CLAUDE.md specification */
 const SCORE_ENTRIES = [
@@ -120,13 +121,17 @@ export default function CoverPage({ report, pageSize }) {
   // when no structured assessment exists.
   const unavailableCategories = getUnavailableCategories(scores, auditStatuses);
   const partialAnalysis       = unavailableCategories.length > 0;
+  // No category produced data: nothing was assessed, so no narrative is shown (D2).
+  const noCoverage            = unavailableCategories.length === CATEGORY_KEYS.length;
+  const unavailableKeys       = CATEGORY_KEYS.filter(k => unavailableCategories.includes(CATEGORY_LABELS[k]));
 
   // Structured assessment fields (null-safe)
-  const headline            = assessment?.headline ?? null;
-  const summary             = assessment?.summary  ?? null;
-  const topOpp              = assessment?.top_opportunity ?? null;
-  const strengths           = assessment?.strengths ?? [];
-  const concerns            = assessment?.concerns  ?? [];
+  const shown               = noCoverage ? null : assessment;
+  const headline            = shown?.headline ?? null;
+  const summary             = shown?.summary  ?? null;
+  const topOpp              = shown?.top_opportunity ?? null;
+  const strengths           = shown?.strengths ?? [];
+  const concerns            = shown?.concerns  ?? [];
 
   // Fallback to flat aiSummary when no structured assessment. On a partial
   // scan the flat summary has no coverage record to verify it against, so it
@@ -171,9 +176,9 @@ export default function CoverPage({ report, pageSize }) {
       {/* ── Partial analysis warning ── */}
       {partialAnalysis ? (
         <View style={S.partialAnalysisNote}>
-          <Text style={S.partialAnalysisLabel}>Partial Analysis</Text>
+          <Text style={S.partialAnalysisLabel}>{noCoverage ? 'Not Assessed' : 'Partial Analysis'}</Text>
           <Text style={S.partialAnalysisText}>
-            {`${unavailableCategories.join(' and ')} data is unavailable — the ${unavailableCategories.length > 1 ? 'corresponding analyzers' : `${unavailableCategories[0]} analyzer`} did not complete. ${narrativeWithheld
+            {noCoverage ? `${ALL_CATEGORIES_UNAVAILABLE} Run a new scan to obtain complete results.` : `${coverageLimitations(unavailableKeys)} ${narrativeWithheld
               ? 'The automated summary is not shown because it could not be verified against the analyzers that completed.'
               : 'The executive summary reflects only analyzers that produced data.'} Run a new scan to obtain complete results.`}
           </Text>

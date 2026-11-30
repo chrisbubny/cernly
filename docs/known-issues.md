@@ -46,21 +46,22 @@ plans can outlive an outage.
 | ID | P | Issue | Verified by |
 |---|---|---|---|
 | KI-15 | P3 | There are two Ask scope rules. The report drawer (`buildAskDrawerContext`) forwards `findingFingerprintId` unless `_isRecLevelContext`. The Guided Fix inline Ask (`guidedFixAskFindingScope`) also refuses an ID equal to the rec fingerprint. Both are in `lib/ask-context.js`. | `chip-context-regression`, `guided-fix-rec-identity` |
+| KI-29 | P2 | **New in D2.** A scan in which no category completes is treated as a normal scan: the report is saved, it counts toward the monthly scan limit (`getMonthlyScansCount` counts every saved report) and `assessment_status` becomes `failed` rather than "not assessed". D2 stops it being *presented* as an assessment (no AI summary or assessment is generated; the overview and PDF state that nothing was assessed). Whether such a scan should be saved, counted or shown as a report is a scan-lifecycle decision for the owner. | `app/api/analyze/route.js` (saveReport has no completion check), `lib/store.js` `getMonthlyScansCount` |
 
 ## Tests and tooling
 
 | ID | P | Issue |
 |---|---|---|
-| KI-28 | P3 | **New in Step 1.** Nine test files outside the KI-25 set still read source text: `enrichment-evidence-regression`, `finding-rec-architecture`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (labelled structural guards), `pdf-render-parity` (ADR-017 parity guard), `lib/__tests__/regressions`, `stage0`, `stage1`. Each needs triage: keep as a labelled structural guard, or convert to production/browser coverage. Not in the approved Step 1 scope. |
+| KI-28 | P3 | **New in Step 1; triaged in D2.** Nine test files outside the KI-25 set still read source text. Triage — **legitimate structural guards** (keep, labelled): `pdf-render-parity` §1 (route and fixture generator require the same ReportPDF; ADR-017), `guided-fix-rec-identity` S1 (removed workarounds stay removed). **Should exercise runtime** (convert in a later, separately approved test PR — not this initiative): `enrichment-evidence-regression` (enrichment prompt → capture the request), `guidance-runtime` (parses RECOMMENDATION_GROUPS/STATIC_PLANS from source → import them), `guided-fix-evidence-regression` (GuidedFix metric gating → browser), `guided-fix-rec-identity` S2–S4 (drawer wiring → browser), `finding-rec-architecture` (store/route SQL strings → pg mock / handler), `lib/__tests__/regressions` (analyzer regex text → run the analyzers on HTML), `stage0` (tryScanLock SQL → pg mock; the route order is already runtime-covered by `release1-runtime-auth`), `stage1` (enrichment field mapping and DDL strings → runtime). |
 | KI-14 | P3 | `npm run build` can't complete in the cloud sandbox because Google Fonts is blocked. A mocked-font build checks compilation only; DigitalOcean does the first real build. |
-| KI-23 | P3 | `stage2`: the limitations assertions target copy that never existed in the repository ("audit could", "do not", lowercase area names). Production `buildCoverageSummary` wording is unchanged since `29a6b93`. Grammar agreement holds; the 4-area sentence reads "Performance and Seo and Security and Accessibility". **Owner copy review pending (D2)** — exact wording in `docs/phase1-plan.md` §D2. | known failure `lib/__tests__/stage2.test.mjs` |
 
-### Test baseline (2026-11-29, Step 1 branch)
+### Test baseline (2026-11-29, D2 branch)
 
-`npm test` → **62 files · 61 pass · 1 known fail · 0 new fail · 0 unexpected pass** (Node 22.23.4).
-`npm run test:browser` → **30 tests · 30 passed · 0 failed · 0 skipped** (Playwright 1.63.0, Chromium).
+`npm test` → **63 files · 63 pass · 0 known fail · 0 new fail · 0 unexpected pass** (Node 22.23.4).
+`npm run test:browser` → **33 tests · 33 passed · 0 failed · 0 skipped** (Playwright 1.63.0, Chromium).
 
-The one known failure is KI-23 (`stage2`, copy decision D2). Resolved in Step 1:
+(Figures from the D2 branch, `fix/d2-coverage-copy`.) KI-23 resolved by D2: the owner
+revised the coverage copy and the `stage2` assertions now assert it. Resolved in Step 1:
 KI-25 (the eleven copied/grepped tests now run production code; KI-19 and KI-22 were
 their symptoms), KI-20 (D1: Vision stays owner-only, ADR-013 revised), KI-21 (D3: the
 dependency test targets the `request-chain` group rec) and KI-13 (Playwright installed;
