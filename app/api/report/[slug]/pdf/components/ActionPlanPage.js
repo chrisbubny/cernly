@@ -28,6 +28,7 @@ import {
   impactColor,
 } from './styles.js';
 import { buildPriorityTasks, getImpact } from '../../../../../../lib/priority-tasks.js';
+import { noCategoryCompleted, ACTION_PLAN_UNAVAILABLE_TITLE, ACTION_PLAN_UNAVAILABLE_BODY } from '../../../../../../lib/coverage-copy.js';
 
 const KNOWN_CATS = new Set(['Performance', 'SEO', 'Security', 'Accessibility']);
 
@@ -162,14 +163,39 @@ function TaskItem({ task, idx }) {
   );
 }
 
+/** No category completed: same unavailable state as the interactive Action Plan tab. */
+function ActionPlanUnavailablePage({ domain, pageSize }) {
+  return (
+    <Page size={pageSize} style={[S.page, { paddingTop: 56 }]}>
+      <RunningHeader domain={domain} />
+      <Text style={S.apSectionTitle}>Action Plan</Text>
+      <View style={S.partialAnalysisNote}>
+        <Text style={S.partialAnalysisLabel}>{ACTION_PLAN_UNAVAILABLE_TITLE}</Text>
+        <Text style={S.partialAnalysisText}>{ACTION_PLAN_UNAVAILABLE_BODY}</Text>
+      </View>
+      <View style={S.footer} fixed>
+        <Text style={S.footerText}>Website Assessment Report — {domain}</Text>
+        <Text
+          style={S.footerText}
+          render={({ pageNumber, totalPages }) => `Page ${pageNumber} of ${totalPages}`}
+        />
+      </View>
+    </Page>
+  );
+}
+
 export default function ActionPlanPage({ report, pageSize }) {
-  const tasks = buildPriorityTasks(report.issues || [], report.recommendations || []);
-
-  if (tasks.length === 0) return null;
-
   const domain = (() => {
     try { return new URL(report.url).hostname; } catch { return report.url; }
   })();
+
+  // Shared condition with the interactive report (lib/coverage-copy.js): when no
+  // category completed, stored recommendations are not supported by scan data.
+  if (noCategoryCompleted(report.auditStatuses)) return <ActionPlanUnavailablePage domain={domain} pageSize={pageSize} />;
+
+  const tasks = buildPriorityTasks(report.issues || [], report.recommendations || []);
+
+  if (tasks.length === 0) return null;
 
   return (
     <Page size={pageSize} style={[S.page, { paddingTop: 56 }]}>

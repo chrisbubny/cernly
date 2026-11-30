@@ -80,3 +80,11 @@ test('control: one completed category still calls the model', async () => {
   finally { Object.assign(console, saved); }
   assert.equal(calls, 1);
 });
+
+test('Action Plan unavailable copy: states insufficient data and points to a new scan, claims no findings', async () => {
+  const { ACTION_PLAN_UNAVAILABLE_TITLE, ACTION_PLAN_UNAVAILABLE_BODY } = await import('../lib/coverage-copy.js');
+  assert.equal(ACTION_PLAN_UNAVAILABLE_TITLE, 'Action plan unavailable');
+  assert.match(ACTION_PLAN_UNAVAILABLE_BODY, /did not collect enough data to identify improvements/);
+  assert.match(ACTION_PLAN_UNAVAILABLE_BODY, /Run a new scan/);
+  assert.doesNotMatch(ACTION_PLAN_UNAVAILABLE_BODY, /no (critical )?issues|good shape|ready/i);
+});

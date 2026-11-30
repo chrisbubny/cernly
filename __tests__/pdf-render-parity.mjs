@@ -143,5 +143,33 @@ async function pages(report) {
   ok('coverage copy (D2): 1, 3 and 4 unavailable categories; nothing-assessed cover shows no narrative');
 }
 
+{
+  // All-failed Action Plan (D2 follow-up): shared noCategoryCompleted() + copy with the
+  // interactive report. The failed-Lighthouse fixture carries real recommendations; when
+  // every category failed they are not supported by scan data and must not print.
+  const KEYS = ['performance', 'seo', 'security', 'accessibility'];
+  const statuses = failed => Object.fromEntries(KEYS.map(k => [k, failed.includes(k) ? { status: 'failed', score: null } : { status: 'completed', score: 80 }]));
+  const scoresOf = failed => Object.fromEntries(KEYS.map(k => [k, failed.includes(k) ? null : 80]));
+  const base = fixtures.fixtureFailedLighthouse;
+  assert.ok((base.recommendations || []).length > 0, 'fixture has stored recommendations');
+
+  const none = (await pages({ ...base, auditStatuses: statuses(KEYS), scores: scoresOf(KEYS) })).join(' ');
+  assert.match(none, /ACTION PLAN UNAVAILABLE/i);
+  assert.match(none, /This scan did not collect enough data to identify improvements to your website, so there are no recommendations to act on\. Run a new scan to try again\./);
+  assert.doesNotMatch(none, /Disable TLS 1\.0 and TLS 1\.1/, 'stored recommendation actions not printed');
+  assert.doesNotMatch(none, /prioritized recommendation/, 'no task count');
+  assert.doesNotMatch(none, /Recommended Next Steps/, 'no next-step sequence');
+
+  const partial = (await pages({ ...base, auditStatuses: statuses(['performance', 'seo', 'accessibility']), scores: scoresOf(['performance', 'seo', 'accessibility']) })).join(' ');
+  assert.doesNotMatch(partial, /ACTION PLAN UNAVAILABLE/i);
+  assert.match(partial, /Disable TLS 1\.0 and TLS 1\.1/, 'partial scan keeps its recommendations');
+  assert.match(partial, /prioritized recommendation/);
+  assert.match(partial, /Recommended Next Steps/);
+
+  const legacy = (await pages({ ...base, auditStatuses: undefined })).join(' ');
+  assert.doesNotMatch(legacy, /ACTION PLAN UNAVAILABLE/i, 'older report without statuses is not treated as nothing assessed');
+  ok('Action Plan: unavailable when no category completed (stored recs withheld); partial and legacy scans keep their plan');
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\npdf-render-parity: ${passed} checks passed.`);

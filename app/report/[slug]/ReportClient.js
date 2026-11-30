@@ -8,7 +8,7 @@ import { compareScans, selectComparisonPair } from '@/lib/comparison';
 import { buildPriorityTasks, getImpact } from '@/lib/priority-tasks';
 import { buildRecMap, resolveIssueRec, resolveTaskWorkItem, workItemKey } from '@/lib/rec-map';
 import { FIX_STATUSES, effectiveStatusKey, tallyActionPlanStatuses } from '@/lib/fix-status';
-import { categoryLabel, coverageLimitations, noCategoryCompleted, ALL_CATEGORIES_UNAVAILABLE, NO_COVERAGE_HEADLINE } from '@/lib/coverage-copy';
+import { categoryLabel, coverageLimitations, noCategoryCompleted, ALL_CATEGORIES_UNAVAILABLE, NO_COVERAGE_HEADLINE, ACTION_PLAN_UNAVAILABLE_TITLE, ACTION_PLAN_UNAVAILABLE_BODY } from '@/lib/coverage-copy';
 import { buildAskDrawerContext, buildAskRequestBody, interpretAskResponse } from '@/lib/ask-context';
 import GuidedFix from './GuidedFix';
 import AffectedElements from './AffectedElements';
@@ -1017,7 +1017,7 @@ function UxCard({ uxScore, uxInsights, uxAnnotations, visionStatus, siteType, ur
 }
 
 /* ─── Ask Cernly drawer ─── */
-function AskCernlyDrawer({ reportId, domain, onClose, initialContext, initialMessage, recFingerprint, findingFingerprintId, activeStep, elementContext, seedMessages, initialExpanded, detectedPlatform, userPlatform }) {
+function AskCernlyDrawer({ reportId, domain, onClose, initialContext, initialMessage, recFingerprint, findingFingerprintId, activeStep, elementContext, seedMessages, initialExpanded, detectedPlatform, userPlatform, noCoverage = false }) {
   const [expanded, setExpanded] = useState(!!initialExpanded);
   const openingMsg = initialContext
     ? `I'm looking at the **${initialContext.category || 'finding'}** issue: **${initialContext.title}**.\n\n${initialContext.detail ? initialContext.detail.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').slice(0, 200) : 'What would you like to know about this finding?'}`
@@ -1036,8 +1036,10 @@ function AskCernlyDrawer({ reportId, domain, onClose, initialContext, initialMes
   const [loading, setLoading] = useState(false);
   const msgsRef = useRef(null);
 
+  // Nothing was assessed (noCategoryCompleted): no suggestions that presuppose findings.
   const SUGGESTED = initialContext
     ? [`How do I fix "${initialContext.title?.slice(0, 40)}…"?`, 'How long will this take to fix?', 'Will this improve my score?', 'Show me an example fix']
+    : noCoverage ? []
     : ['What should I fix first?', 'How do I improve my LCP score?', 'What SEO issues hurt me most?'];
 
   const scrollToBottom = useCallback(() => {
@@ -1722,6 +1724,9 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
   // buildPriorityTasks and getImpact are imported from lib/priority-tasks.js
   // (shared with PDF and other consumers — single source of truth)
   const priorities = buildPriorityTasks(allIssues, report?.recommendations);
+  // No category completed (D2): nothing the scan collected can support an Action Plan,
+  // whatever recommendations are stored. Partial scans are unaffected (false).
+  const noCoverage = noCategoryCompleted(report?.auditStatuses);
 
   // Fallback discoveries
   const fallbackDiscoveries = (() => {
@@ -1846,7 +1851,6 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
     const assessmentStatus = report.assessmentStatus || null;
     // No category completed (D2): nothing was assessed. Any stored assessment (older
     // scans generated one from no data) is not shown as a completed assessment.
-    const noCoverage = noCategoryCompleted(report.auditStatuses);
     const hasAssessment = !noCoverage && assessmentStatus === 'completed' && assessment;
 
     // Top opportunity from assessment, linked to the actual saved recommendation
@@ -1911,7 +1915,7 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
       : [];
 
     // Suggested questions for Ask Cernly
-    const suggestedQs = topRec
+    const suggestedQs = noCoverage ? [] : topRec
       ? [
           `How do I fix "${(topRec.title || '').slice(0, 38)}${(topRec.title || '').length > 38 ? '…' : ''}"?`,
           'What should I prioritize first?',
@@ -2385,7 +2389,33 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
     );
   };
 
-  const renderActionPlan = () => (
+  const renderActionPlanUnavailable = () => (
+    <div>
+      <h2 style={{ fontFamily: 'var(--font-manrope, Manrope, sans-serif)', fontWeight: 800,
+        fontSize: 16, color: '#151621', margin: '0 0 14px', letterSpacing: '-.02em' }}>
+        Action plan
+      </h2>
+      <div role="status" style={{ display: 'flex', gap: 10, alignItems: 'flex-start',
+        background: '#fffbf0', border: '1px solid #fde68a', borderRadius: 12, padding: '16px 18px' }}>
+        <svg width="16" height="16" viewBox="0 0 24 24" {...sa} stroke="#efa642" style={{ flexShrink: 0, marginTop: 3 }}>
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+          <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+        <div>
+          <div style={{ fontSize: 15, fontWeight: 800, color: '#151621', marginBottom: 4 }}>{ACTION_PLAN_UNAVAILABLE_TITLE}</div>
+          <div style={{ fontSize: 13, color: '#92400e', lineHeight: 1.55, marginBottom: 12 }}>{ACTION_PLAN_UNAVAILABLE_BODY}</div>
+          <button onClick={() => handleRescan()}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '7px 13px',
+              background: '#151621', color: '#fff', border: 0, borderRadius: 9, fontWeight: 700,
+              fontSize: 12, cursor: 'pointer', fontFamily: 'inherit' }}>
+            Re-scan
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderActionPlan = () => noCoverage ? renderActionPlanUnavailable() : (
     <div>
       {/* Header with journey breadcrumb */}
       <div style={{ marginBottom: 18 }}>
@@ -2593,6 +2623,7 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
       {/* Ask Cernly drawer — shown on demand */}
       {drawerOpen && report && (
         <AskCernlyDrawer reportId={id} domain={domain}
+          noCoverage={noCoverage}
           initialContext={drawerContext?._initialMessage ? null : drawerContext}
           initialMessage={drawerContext?._initialMessage || null}
           findingFingerprintId={drawerContext?._findingFingerprintId || null}
@@ -3078,7 +3109,7 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
                     Previously suppressed when assessment had top_opportunity, but that hid the banner
                     precisely when the report had the most useful content. The banner and Cernly's Take
                     serve different locations (above-tab vs Overview tab content), so both can coexist. */}
-                {!tipDismissed && (
+                {!tipDismissed && !noCoverage && (
                   <div style={{
                     display: 'flex', alignItems: 'center', gap: 12,
                     background: 'linear-gradient(135deg, rgb(138, 70, 248), rgb(54, 135, 250))',
@@ -3161,7 +3192,7 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
                           <path d={t.icon}/>
                         </svg>
                         {t.label}
-                        {t.key === 'action' && priorities.length > 0 && (
+                        {t.key === 'action' && !noCoverage && priorities.length > 0 && (
                           <span style={{ fontSize: 10, fontWeight: 800, background: '#ef6473',
                             color: '#fff', borderRadius: 20, padding: '1px 6px', lineHeight: 1.5 }}>
                             {priorities.filter(p => p.severity === 'critical').length || priorities.length}
