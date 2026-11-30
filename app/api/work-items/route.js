@@ -7,6 +7,7 @@ import {
   deriveWorkItemScopeKey,
   updateGuideProgress,
 } from '@/lib/store';
+import { sanitizeGuideProgress } from '@/lib/guide-progress';
 
 // GET /api/work-items?url=<page-url>
 // Returns all work items for the authenticated user for the given page URL.
@@ -68,13 +69,18 @@ export async function PATCH(request) {
 
   await ensureWorkItemsTable();
 
-  // guideProgress-only update (no userStatus required)
+  // guideProgress-only update (no userStatus required). Only well-formed fields are
+  // stored (lib/guide-progress.js); a body with none is rejected, never stored empty.
   if (guideProgress && !userStatus) {
+    const cleanProgress = sanitizeGuideProgress(guideProgress);
+    if (!Object.keys(cleanProgress).length) {
+      return NextResponse.json({ error: 'guideProgress has no valid fields' }, { status: 400 });
+    }
     let updated;
     try {
-      updated = await updateGuideProgress(userId, { recFingerprint, scopeKey, guideProgress });
+      updated = await updateGuideProgress(userId, { recFingerprint, scopeKey, guideProgress: cleanProgress });
     } catch (e) {
-      console.error('[work-items] guideProgress update error:', e.message);
+      console.error('[work-items] guideProgress update error:', e.name);
       return NextResponse.json({ error: 'Failed to save guide progress' }, { status: 500 });
     }
     if (!updated) return NextResponse.json({ error: 'Work item not found' }, { status: 404 });

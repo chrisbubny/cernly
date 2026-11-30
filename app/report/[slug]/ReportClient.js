@@ -2616,6 +2616,8 @@ export default function ReportClient({ isPro, userName, userAvatar }) {
           reportIntegerId={report.id}
           pageUrl={report.url}
           workItem={workItems[guidedFixRec.fingerprint] || null}
+          // Keep the map current after a progress save so reopening restores it (KI-26).
+          onWorkItemUpdate={wi => { if (wi?.recFingerprint) setWorkItems(m => ({ ...m, [wi.recFingerprint]: { ...(m[wi.recFingerprint] || {}), ...wi } })); }}
           domain={domain}
           detectedPlatform={report.seoData?.platform || null}
           userPlatform={userPlatformPref}

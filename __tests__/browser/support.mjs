@@ -36,8 +36,16 @@ export async function openReport(page, opts = {}) {
     switch (url.pathname) {
       case '/api/report': return json(route, report);
       case '/api/work-items':
-        if (method === 'PATCH') { calls.workItemsPatch.push(body()); return json(route, { ok: true }); }
+        // opts.workItems(method, body, route) lets a test model the real API (e.g. a
+        // stateful store that survives reloads); otherwise a static map is served.
+        if (method === 'PATCH') {
+          const b = body(); calls.workItemsPatch.push(b);
+          if (opts.workItems) return opts.workItems('PATCH', b, route);
+          // Default: the production success shape (app/api/work-items PATCH).
+          return json(route, { workItem: { id: 1, recFingerprint: b?.recFingerprint, userStatus: b?.userStatus || 'in_progress', guideProgress: b?.guideProgress || null } });
+        }
         if (method === 'POST') return json(route, { item: { id: 1, rec_fingerprint: body()?.recFingerprint, status: 'in_progress', guide_progress: {} } });
+        if (opts.workItems) return opts.workItems('GET', null, route);
         return json(route, { workItems: opts.workItemsMap || {} });   // production shape: map keyed by rec fingerprint
       case '/api/work-items/verify': {
         const b = body(); calls.verify.push(b);

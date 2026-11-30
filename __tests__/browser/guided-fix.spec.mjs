@@ -156,32 +156,116 @@ for (const persona of ['Website owner', 'CMS administrator', 'Developer']) {
   });
 }
 
-test('KI-26 (characterization): progress PATCH omits the fields the work-items API requires', async ({ page }) => {
-  const { calls, report } = await openReport(page, {
-    guidePlan: (b, route) => ok(route, plan('ai', b)),
-    workItemsMap: { 'lh:lcp-breakdown-insight': { id: 77, recFingerprint: 'lh:lcp-breakdown-insight', userStatus: 'in_progress', guideProgress: null } },
-  });
+// ── KI-26 fixed (Step 2 PR 4): progress saves and restores ────────────────────
+// A fake /api/work-items that enforces the real route's contract (recFingerprint,
+// pageUrl, guideProgress required; JSONB merge; GET map keyed by rec fingerprint,
+// field `guideProgress`). The store lives in the test, so it survives reloads and
+// new browser contexts. `failNext` makes the next N saves fail with that status.
+function progressApi() {
+  const store = {};
+  const api = { store, failNext: [], patches: 0 };
+  api.handler = (method, b, route) => {
+    if (method === 'GET') return ok(route, { workItems: Object.fromEntries(Object.entries(store).map(([k, v]) => [k, { ...v }])) });
+    api.patches++;
+    const status = api.failNext.shift();
+    if (status) return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error: 'Failed to save guide progress' }) });
+    if (!b?.recFingerprint || !b?.pageUrl || !b?.guideProgress) return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'recFingerprint is required' }) });
+    const cur = store[b.recFingerprint] || { id: Object.keys(store).length + 1, recFingerprint: b.recFingerprint, userStatus: 'in_progress', guideProgress: {} };
+    store[b.recFingerprint] = { ...cur, guideProgress: { ...cur.guideProgress, ...b.guideProgress } };
+    return ok(route, { workItem: store[b.recFingerprint] });
+  };
+  return api;
+}
+const closeDrawer = async page => {
+  await page.getByRole('button', { name: 'Close guided fix' }).click();
+  await expect(page.getByText('CERNLY GUIDED FIX')).toHaveCount(0);
+};
+
+test('KI-26: saves send the contract the API requires and are accepted', async ({ page }) => {
+  const api = progressApi();
+  const { calls, report } = await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)), workItems: api.handler });
   await toFixStep(page);
-  await expect.poll(() => calls.workItemsPatch.length).toBeGreaterThan(0);
+  await expect.poll(() => api.store['lh:lcp-breakdown-insight']?.guideProgress?.step).toBe(2);
   const body = calls.workItemsPatch.at(-1);
-  expect(body).toHaveProperty('id', 77);
-  expect(body).toHaveProperty('guide_progress');
-  expect(body).not.toHaveProperty('recFingerprint');   // route: 400 'recFingerprint is required'
-  expect(body).not.toHaveProperty('guideProgress');
-  expect(report.url).toBeTruthy();
-  // __tests__/work-items-progress-contract.test.mjs feeds this exact shape to the real route handler.
+  expect(Object.keys(body).sort()).toEqual(['guideProgress', 'pageUrl', 'recFingerprint']);
+  expect(body.recFingerprint).toBe('lh:lcp-breakdown-insight');
+  expect(body.pageUrl).toBe(report.url);
+  expect(api.store['lh:lcp-breakdown-insight'].guideProgress).toMatchObject({ step: 2, role: 'cms-admin' });
+  await expect(page.getByText(/progress couldn.t be saved/)).toHaveCount(0);
 });
 
-test('KI-26 (characterization): saved progress is not restored on reopen', async ({ page }) => {
-  await openReport(page, {
-    guidePlan: (b, route) => ok(route, plan('ai', b)),
-    workItemsMap: { 'lh:lcp-breakdown-insight': { id: 77, recFingerprint: 'lh:lcp-breakdown-insight', userStatus: 'in_progress',
-      guideProgress: { step: 2, role: 'cms-admin', completedSteps: [] } } },
-  });
+test('KI-26: reopening in the same session restores step, role and completed steps', async ({ page }) => {
+  const api = progressApi();
+  await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)), workItems: api.handler });
+  let drawer = await toFixStep(page, 'Developer');
+  await drawer.getByRole('button', { name: 'Mark complete' }).first().click();
+  await expect.poll(() => api.store['lh:lcp-breakdown-insight']?.guideProgress?.completedSteps?.length).toBe(1);
+  await closeDrawer(page);
+  drawer = await openLcpGuidedFix(page);
+  await expect(drawer.getByText('Step-by-step fix')).toBeVisible();
+  await expect(drawer.getByText(/completed the guidance steps/)).toBeVisible();   // the one step is restored as complete
+});
+
+test('KI-26: a page refresh restores progress from the server', async ({ page }) => {
+  const api = progressApi();
+  await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)), workItems: api.handler });
+  await toFixStep(page);
+  await expect.poll(() => api.store['lh:lcp-breakdown-insight']?.guideProgress?.step).toBe(2);
+  await page.reload();
   const drawer = await openLcpGuidedFix(page);
-  // API shape is `guideProgress`; GuidedFix reads `guide_progress`, so it opens at Understand, not Fix.
+  await expect(drawer.getByText('Step-by-step fix')).toBeVisible();
+});
+
+test('KI-26: a new authenticated session (fresh browser context) restores progress', async ({ page, browser }) => {
+  const api = progressApi();
+  await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)), workItems: api.handler });
+  await toFixStep(page, 'Developer');
+  await expect.poll(() => api.store['lh:lcp-breakdown-insight']?.guideProgress?.role).toBe('developer');
+  const ctx = await browser.newContext({ baseURL: 'http://cernly.test' });
+  const page2 = await ctx.newPage();
+  const { calls } = await openReport(page2, { guidePlan: (b, route) => ok(route, plan('ai', b)), workItems: api.handler });
+  const drawer = await openLcpGuidedFix(page2);
+  await expect(drawer.getByText('Step-by-step fix')).toBeVisible();
+  await expect.poll(() => calls.guidePlan.at(-1)?.persona).toBe('developer');
+  await ctx.close();
+});
+
+test('KI-26: progress is independent per recommendation', async ({ page }) => {
+  const api = progressApi();
+  api.store['lh:lcp-breakdown-insight'] = { id: 1, recFingerprint: 'lh:lcp-breakdown-insight', userStatus: 'in_progress', guideProgress: { step: 2, role: 'developer' } };
+  await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)), workItems: api.handler });
+  await page.getByRole('button', { name: /^Action plan/ }).click();
+  await page.getByText('Fix missing or weak SEO metadata', { exact: true }).first().click();
+  await page.getByRole('button', { name: /Guide me through this fix/ }).first().click();
+  await expect(page.getByText('CERNLY GUIDED FIX')).toBeVisible();
+  await expect(page.getByText(/Here.s what we found/)).toBeVisible();          // seo-meta starts fresh
+  await expect(page.getByText('Step-by-step fix')).toHaveCount(0);
+  expect(api.store['seo-meta']).toBeUndefined();
+});
+
+test('KI-26: a failed save is shown, never treated as saved; Retry save persists it', async ({ page }) => {
+  const api = progressApi();
+  api.failNext = [500, 500, 500, 500, 500, 500];
+  await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)), workItems: api.handler });
+  await toFixStep(page);
+  const notice = page.getByRole('status').filter({ hasText: /progress couldn.t be saved/ });
+  await expect(notice).toBeVisible();
+  expect(api.store['lh:lcp-breakdown-insight']).toBeUndefined();
+  api.failNext = [];
+  await notice.getByRole('button', { name: 'Retry save' }).click();
+  await expect(notice).toHaveCount(0);
+  await expect.poll(() => api.store['lh:lcp-breakdown-insight']?.guideProgress?.step).toBe(2);
+});
+
+test('KI-26: a rejected (400) save is not reported as saved and nothing restores from it', async ({ page }) => {
+  const api = progressApi();
+  api.failNext = Array(10).fill(400);
+  await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)), workItems: api.handler });
+  await toFixStep(page);
+  await expect(page.getByText(/progress couldn.t be saved/)).toBeVisible();
+  await closeDrawer(page);
+  const drawer = await openLcpGuidedFix(page);
   await expect(drawer.getByText(/Here.s what we found/)).toBeVisible();
-  await expect(drawer.getByText('Step-by-step fix')).toHaveCount(0);
 });
 
 /** Action plan tab → expand the task card titled `title`; returns the card locator. */
