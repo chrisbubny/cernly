@@ -10,7 +10,7 @@ is broken or fixed. The decision behind it is ADR-018.
 | `npm test` | Every test file under `__tests__/` and `lib/__tests__/`, with the fixed environment below, compared test-by-test with `__tests__/known-failures.json` |
 | `npm test -- guidance ask` | Only files whose path contains a filter |
 | `npm test -- --json` | Machine-readable results |
-| `npm test -- --with-db` | Also runs the real-PostgreSQL files `ask-quota-integration.mjs` and `guidance-cache-db.mjs` (**never** production; `guidance-cache-db` refuses any non-local host). Local setup: [Local PostgreSQL](#local-postgresql) |
+| `npm test -- --with-db` | Also runs the real-PostgreSQL files `ask-quota-integration.mjs`, `guidance-cache-db.mjs` and `ask-allowance-db.mjs` (**never** production; the last two refuse any non-local host). Local setup: [Local PostgreSQL](#local-postgresql) |
 | `npm run test:browser` | **Required.** Playwright suite in `__tests__/browser/` against the bundled production `ReportClient`. Fails if the browser is unavailable, if any test fails, or if any test is skipped (each skipped test is listed by name). See [Browser tests](#browser-tests) |
 | `npm run test:browser -- guided-fix` | Only matching spec files/titles. `-- --allow-skipped` reports skips without failing (local iteration only) |
 | `npm run test:all` | `npm test && npm run test:browser` — the full required run before completion |
@@ -38,9 +38,9 @@ is broken or fixed. The decision behind it is ADR-018.
 `npm test` does not run browser tests. Its summary ends with a `NOT RUN here: N browser spec
 files` line on every run, so a node-only pass is never mistaken for full coverage.
 
-**Baseline (2026-11-29, PR 2 branch):**
-- `npm test`: 66 files · 66 pass (68 with `--with-db` against a local cluster) · 0 known fail · 0 new fail · 0 unexpected pass · Node 22.23.4
-- `npm run test:browser`: 37 tests · 37 passed · 0 failed · 0 skipped · Playwright 1.63.0 / Chromium
+**Baseline (2026-11-29, PR 3 branch):**
+- `npm test`: 68 files · 68 pass (71 with `--with-db` against a local cluster) · 0 known fail · 0 new fail · 0 unexpected pass · Node 22.23.4
+- `npm run test:browser`: 42 tests · 42 passed · 0 failed · 0 skipped · Playwright 1.63.0 / Chromium
 
 ## Rules for tests
 
@@ -151,7 +151,7 @@ style *is* the state (the tab bar marks the active tab only by `font-weight: 800
 | Scan / analyzers | `phase1-scan-route`, `phase1-coverage`, `insight-evidence-extraction`, `capture-desktop`, `a11y-element-evidence`, `lib/__tests__/scoring`, `lib/__tests__/stage0–5`, `regressions` (source reads: KI-28), `implementation-pass1` (Lighthouse failure logging) |
 | Findings / recommendations / Action Plan | `finding-rec-architecture`, `group-key-regression`, `fixcard-rec-matching`, `action-plan-category-pills`, `enrichment-evidence-regression`, `action-plan-dedup`, `lib/__tests__/recommendations`, `items-persistence`, `lib/__tests__/milestone1` (incl. KI-27) · browser: `report-ui` |
 | Guided Fix / guidance | `lib/__tests__/guidance-cache` (policy), `guidance-cache-route` (KI-16 lifecycle, D9, concurrency), `guidance-cache-db` (SQL on real PostgreSQL), `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `work-items-progress-contract` (KI-26), `investigations/lcp-breakdown-repro` (characterization) · browser: `guided-fix` |
-| Ask | `ask-api-resilience` (incl. KI-17 `_debug` contract), `ai-log-hygiene` (all AI callers: no model output, provider text or key in logs/returns), `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (quota, KI-18) · browser: `guided-fix`, `report-ui` (drawer) |
+| Ask | `ask-api-resilience` (incl. KI-17 `_debug` contract), `ai-log-hygiene` (all AI callers: no model output, provider text or key in logs/returns), `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (D8 statuses, allowance release, KI-31), `lib/__tests__/ask-allowance` (one release per request), `lib/__tests__/ask-client-failures`, `ask-allowance-db` (real PostgreSQL) · browser: `guided-fix`, `report-ui` (drawer) |
 | Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits) · browser: `report-ui` (verification banner) |
 | Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection`, `ai-summary-token-budget`, `coverage-copy` (D2), `lib/__tests__/stage2` · PDF: `pdf-render-parity` · browser: `report-ui` (Coverage limitations) |
 | PDF | `pdf-phase1`, `pdf-phase3-fixes`, `pdf-render-parity`, `pdf-route-evidence` |

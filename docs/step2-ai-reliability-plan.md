@@ -1,7 +1,7 @@
 # Step 2 — AI reliability and privacy: implementation plan
 
 Status: **approved 2026-11-29.** PR 1 (§2) implemented on `fix/ai-error-privacy`; PR 2 (§1) on
-`fix/guidance-cache-reliability` (ADR-024); PR 3 follows.
+`fix/guidance-cache-reliability` (ADR-024); PR 3 (§3, D8) on `fix/ask-failures-allowance` (ADR-025).
 Original plan text below; implementation notes are added per PR. Written 2026-11-29 after
 Step 1. Covers KI-16, KI-17, KI-18 and KI-24 (`docs/known-issues.md`), under decision D6
 and the architectural requirements of 2026-11-29. D7 (live diagnostics) is still pending
@@ -235,6 +235,18 @@ consumed when the process dies mid-request — the same as today.
   code; changing it is a separate billing decision.
 - `ask_limit_reached` logs the Clerk user id. Allowed by current practice; flag if user ids
   count as PII for logging.
+
+### 3.3a Implementation notes (PR 3)
+
+- The no-key check moved before the reservation (500 `ai_unconfigured`, nothing charged).
+- Responses carry `allowanceReleased` (true / false / null when nothing was charged); the
+  "didn't count" sentence is added only when the release succeeded.
+- Idempotency is shown by the state machine tests (50 concurrent cleanup calls → one
+  release; consume/release ordering) and by the route (failure branch + finally).
+- Both Ask UIs: failures shown as failures with Retry when retryable; failed turns marked and
+  excluded from model context (client `askHistory`, server filter). The inline Ask's Retry
+  previously resent the wrong message (the last assistant turn); fixed.
+- Fail-open registered as KI-31; duplicate question in drawer context as KI-32.
 
 ### 3.4 Tests
 

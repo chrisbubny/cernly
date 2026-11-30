@@ -17,7 +17,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import AffectedElements from './AffectedElements';
 import AskMarkdown from './AskMarkdown';
 import { KNOWN_PLATFORMS } from '@/lib/platform';
-import { guidedFixAskFindingScope } from '@/lib/ask-context';
+import { guidedFixAskFindingScope, askHistory, interpretAskResponse } from '@/lib/ask-context';
 import { guidedFixSelectedFindingFp, guidePlanFocusIssue } from '@/lib/guided-fix-context';
 
 // ---------------------------------------------------------------------------
@@ -460,12 +460,15 @@ function InlineChatPanel({ step, messages, input, loading, error, inputRef, onIn
           <div style={{ background: 'rgba(239,100,115,.08)', border: '1px solid rgba(239,100,115,.25)',
             borderRadius: 8, padding: '8px 12px', fontSize: 12, color: '#c0152f',
             display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span>{error}</span>
-            <button onClick={() => onSend(messages[messages.length - 1]?.content || '')}
-              style={{ background: 'none', border: 'none', color: PURPLE, fontSize: 11,
-                fontWeight: 700, cursor: 'pointer', fontFamily: FONT, flexShrink: 0 }}>
-              Retry
-            </button>
+            <span>{typeof error === 'string' ? error : error.message}</span>
+            {/* Retry resends the question that failed (it was removed from the thread). */}
+            {(typeof error === 'string' || error.retryable) && (
+              <button onClick={() => onSend(typeof error === 'string' ? '' : error.question)}
+                style={{ background: 'none', border: 'none', color: PURPLE, fontSize: 11,
+                  fontWeight: 700, cursor: 'pointer', fontFamily: FONT, flexShrink: 0 }}>
+                Retry
+              </button>
+            )}
           </div>
         )}
         <div ref={messagesEndRef} />
@@ -900,28 +903,24 @@ export default function GuidedFix({
             ? { findingFingerprintId: guidedFixAskFindingScope(issue, rec) }
             : {}),
           activeStep: chatStep,
-          messages: chatMessages.slice(-6),
+          messages: askHistory(chatMessages),
           ...(opts.elementContext ? { elementContext: opts.elementContext } : {}),
           // Forward user-confirmed platform when scan detected nothing
           ...(!detectedPlatform && localUserPlatform ? { userPlatform: localUserPlatform } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        // Surface API errors clearly. 422 = finding unavailable; 429 = quota reached.
-        // Other non-2xx errors indicate a server or auth problem.
-        const userMsg = data.message
-          || (res.status === 422 ? 'The selected finding is no longer available in this report.'
-            : res.status === 429 ? 'You\'ve reached your Ask Cernly limit for this month.'
-            : res.status === 401 ? 'Sign in to use Ask Cernly.'
-            : 'Ask Cernly is temporarily unavailable — please try again shortly.');
-        setChatMessages(prev => [...prev, { role: 'assistant', content: userMsg }]);
-        return;
+      const outcome = interpretAskResponse(res.status, data);
+      if (outcome.kind === 'answer') {
+        setChatMessages(prev => [...prev, { role: 'assistant', content: outcome.text }]);
+      } else {
+        // D8: a failure is never added as an assistant answer (or sent as context
+        // later). The question is taken back out and shown in the error banner.
+        setChatMessages(prev => prev.slice(0, -1));
+        setChatError({ message: outcome.message, retryable: outcome.retryable, question: q });
       }
-      const answer = data.answer || 'Ask Cernly couldn\'t generate a response — please try rephrasing your question.';
-      setChatMessages(prev => [...prev, { role: 'assistant', content: answer }]);
     } catch {
-      setChatError('Could not reach the assistant — check your connection and try again.');
+      setChatError({ message: 'Could not reach the assistant — check your connection and try again.', retryable: true, question: q });
       setChatMessages(prev => prev.slice(0, -1)); // remove optimistic user message
     } finally {
       setChatLoading(false);

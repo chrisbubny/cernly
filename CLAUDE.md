@@ -291,6 +291,8 @@ Do not apply speculative fixes in sequence without diagnosing the root cause.
 
 ### `_debug` response field — sanitization requirements
 
+`/api/ask` failures use real status codes (D8): 503 temporary AI failure, 500 provider rejection/unexpected, 401/400/422/429 as before; never a 200 `answer` (docs/architecture.md §Responses and allowance). Failed requests release their Ask allowance (ADR-025).
+
 `/api/ask` returns a `_debug` field on error responses: `{ reqId, stage, status?, errorType?, lastFailure?, lastStatus? }`.
 
 This field is returned to the browser and visible in DevTools. Every value is a fixed code (KI-17 fixed, Step 2 PR 1; enforced by `ask-api-resilience` and `ai-log-hygiene`):

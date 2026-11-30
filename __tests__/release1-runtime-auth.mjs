@@ -24,7 +24,7 @@ import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 // ── State + mocks ────────────────────────────────────────────────────────────
-let viewer, authThrows, report, subscription, monthly, validSession, reservation, reserveThrows, lockOk, calls, fetches, anthropic;
+let viewer, authThrows, report, subscription, monthly, validSession, reservation, reserveThrows, releaseBehavior, lockOk, calls, fetches, anthropic;
 const rec = (name, ...a) => calls.push([name, ...a]);
 
 mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => { if (authThrows) throw new Error('clerk down'); return { userId: viewer }; } } });
@@ -34,6 +34,7 @@ mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   getReportBySlug:            async s => { rec('getReportBySlug', s); return report && structuredClone(report); },
   getRecommendationsByReport: async id => { rec('getRecommendationsByReport', id); return []; },
   reserveAskSlot:             async uid => { rec('reserveAskSlot', uid); if (reserveThrows) throw new Error('db down'); return reservation; },
+  releaseAskSlot:             async (uid, month) => { rec('releaseAskSlot', uid, month); return releaseBehavior(); },
   getReportsByDomain:         async (...a) => { rec('getReportsByDomain', ...a); return []; },
   getReportsByDomainFull:     async (...a) => { rec('getReportsByDomainFull', ...a); return []; },
   getUserSubscription:        async uid => { rec('getUserSubscription', uid); return subscription; },
@@ -63,7 +64,9 @@ const pdfRoute    = await import('../app/api/report/[slug]/pdf/route.js');
 let logs;
 beforeEach(() => {
   viewer = 'owner'; authThrows = false; subscription = null; monthly = 0; validSession = false;
-  reservation = { allowed: true, count: 1, limit: 100 }; reserveThrows = false; lockOk = false;
+  reservation = { allowed: true, count: 1, limit: 100, month: '2026-11-01' }; reserveThrows = false; lockOk = false;
+  releaseBehavior = async () => true;
+  delete process.env.BYPASS_SCAN_LIMIT;
   calls = []; fetches = []; logs = [];
   report = { id: 42, slug: 'abc-123', userId: 'owner', url: 'https://site.test/', isPublic: false, paid: false, scores: {}, issues: [] };
   anthropic = () => Response.json({ model: 'claude-haiku-5-5', usage: { input_tokens: 700, output_tokens: 90 }, content: [{ type: 'text', text: 'Answer' }] });
@@ -186,34 +189,120 @@ test('ask: cost instrumentation logs tokens and estimate; the API key is never l
   assert.ok(!logs.some(l => l.includes('sk-test-fake')));
 });
 
-// KI-18 (characterization): when no usable answer is delivered the reserved slot is
-// still consumed — the store has no release path and the route never calls one.
-// D6 (approved): release the reservation when no usable response is delivered.
-// Flip these when Step 2 implements the release.
-// (The failure itself is returned as HTTP 200 with a generic answer and a _debug
-// stage — characterized for KI-17 in ask-api-resilience.)
-test('KI-18 (characterization): every model failing delivers no usable answer and the reserved slot is not released', async () => {
-  anthropic = () => new Response(JSON.stringify({ error: { type: 'overloaded_error' } }), { status: 529 });
-  const body = await (await askPost({})).json();
-  assert.equal(body.answer, 'Something went wrong — please try again.');
-  assert.equal(body._debug.stage, 'all_models_failed');
-  assert.equal(names().filter(n => n === 'reserveAskSlot').length, 1, 'slot reserved');
-  assert.ok(!names().some(n => /release|refund/i.test(n)), 'no release call exists or is made');
+// ── KI-18 / D6 / D8: allowance release and failure statuses (Step 2 PR 3) ─────
+const releases = () => calls.filter(c => c[0] === 'releaseAskSlot');
+const FAILS = {
+  'every model fails (529)':  { model: () => new Response(JSON.stringify({ error: { type: 'overloaded_error' } }), { status: 529 }), status: 503, error: 'ai_unavailable', retryable: true },
+  'empty answer from every model': { model: () => Response.json({ stop_reason: 'end_turn', content: [] }), status: 503, error: 'ai_unavailable', retryable: true },
+  'timeout on every model':   { model: () => { const e = new Error('t'); e.name = 'TimeoutError'; throw e; }, status: 503, error: 'ai_unavailable', retryable: true },
+  'network error':            { model: () => { throw new TypeError('fetch failed'); }, status: 503, error: 'ai_unavailable', retryable: true },
+  'provider rejects the key (401)': { model: () => new Response(JSON.stringify({ error: { type: 'authentication_error' } }), { status: 401 }), status: 500, error: 'ai_request_rejected', retryable: false },
+};
+for (const [label, f] of Object.entries(FAILS)) {
+  test(`ask: ${label} → ${f.status} ${f.error}; slot released exactly once, on the charged month`, async () => {
+    anthropic = f.model;
+    const res = await askPost({});
+    assert.equal(res.status, f.status);
+    const body = await res.json();
+    assert.equal(body.error, f.error);
+    assert.equal(body.retryable, f.retryable);
+    assert.equal(body.allowanceReleased, true);
+    assert.match(body.message, /didn't count toward your monthly allowance/);
+    assert.ok(!('answer' in body), 'no failure presented as an answer');
+    assert.deepEqual(releases(), [['releaseAskSlot', 'owner', '2026-11-01']]);
+  });
+}
+
+test('ask: success consumes the slot — no release', async () => {
+  assert.equal((await askPost({})).status, 200);
+  assert.equal(releases().length, 0);
 });
 
-test('KI-18 (characterization): an empty model answer is also not refunded', async () => {
-  anthropic = () => Response.json({ model: 'claude-haiku-5-5', stop_reason: 'end_turn', content: [] });
-  const body = await (await askPost({})).json();
-  assert.equal(body._debug.stage, 'all_models_failed');
-  assert.equal(names().filter(n => n === 'reserveAskSlot').length, 1);
-  assert.ok(!names().some(n => /release|refund/i.test(n)));
+test('ask: an error thrown after reservation (while building context) still releases once', async () => {
+  // A report whose issues cannot be read: the route throws after the reservation.
+  report = new Proxy(structuredClone(report), { get(t, k) { if (k === 'issues') throw new Error('corrupt issues'); return t[k]; } });
+  const saved = globalThis.structuredClone; globalThis.structuredClone = v => v;
+  try { await askPost({}).then(r => r.status, e => 'threw'); } finally { globalThis.structuredClone = saved; }
+  assert.deepEqual(releases(), [['releaseAskSlot', 'owner', '2026-11-01']]);
 });
 
-test('ask: quota DB error fails open (documented behavior) and is logged without blocking the user', async () => {
+test('ask: month boundary — the release targets the month that was charged, not the current one', async () => {
+  reservation = { ...reservation, month: '2026-10-01' };   // charged in October
+  anthropic = FAILS['every model fails (529)'].model;         // finishes "in November"
+  await askPost({});
+  assert.deepEqual(releases(), [['releaseAskSlot', 'owner', '2026-10-01']]);
+});
+
+test('ask: release fails (DB error) → still an honest 503; allowanceReleased false; no "didn\'t count" claim', async () => {
+  releaseBehavior = async () => { throw new Error('db down'); };
+  anthropic = FAILS['every model fails (529)'].model;
+  const res = await askPost({});
+  assert.equal(res.status, 503);
+  const body = await res.json();
+  assert.equal(body.allowanceReleased, false);
+  assert.doesNotMatch(body.message, /didn't count/);
+  assert.equal(releases().length, 1, 'not retried in the same request');
+  assert.ok(logs.some(l => l.includes('allowance_release failed')));
+});
+
+test('ask: release finds no row → allowanceReleased false', async () => {
+  releaseBehavior = async () => false;
+  anthropic = FAILS['every model fails (529)'].model;
+  assert.equal((await (await askPost({})).json()).allowanceReleased, false);
+});
+
+test('ask: 20 concurrent requests, every other one failing → one release per failed request, none for answers', async () => {
+  let n = 0;
+  anthropic = () => (n++ % 4 < 2 ? FAILS['every model fails (529)'].model() : Response.json({ usage: {}, content: [{ type: 'text', text: 'A' }] }));
+  const results = await Promise.all(Array.from({ length: 20 }, () => askPost({}).then(r => r.status)));
+  const failed = results.filter(s => s === 503).length;
+  assert.ok(failed > 0 && failed < 20, `mixed outcomes (${failed} failed)`);
+  assert.equal(releases().length, failed);
+  assert.equal(calls.filter(c => c[0] === 'reserveAskSlot').length, 20);
+});
+
+test('ask: client retry after a failure is a new request — its own reservation; the failed one released once', async () => {
+  anthropic = FAILS['every model fails (529)'].model;
+  assert.equal((await askPost({})).status, 503);
+  anthropic = () => Response.json({ usage: {}, content: [{ type: 'text', text: 'A' }] });
+  assert.equal((await askPost({})).status, 200);
+  assert.equal(calls.filter(c => c[0] === 'reserveAskSlot').length, 2);
+  assert.equal(releases().length, 1);
+});
+
+test('ask: rejected before reservation (401, 422, 429) → nothing reserved, nothing released', async () => {
+  viewer = null; assert.equal((await askPost({})).status, 401);
+  viewer = 'owner'; assert.equal((await askPost({ findingFingerprintId: 'lh:not-in-report' })).status, 422);
+  reservation = { allowed: false, count: 100, limit: 100 }; assert.equal((await askPost({})).status, 429);
+  assert.equal(releases().length, 0);
+});
+
+test('ask: no API key → HTTP 500 ai_unconfigured, before any reservation (D8)', async () => {
+  delete process.env.ANTHROPIC_API_KEY;
+  const res = await askPost({});
+  assert.equal(res.status, 500);
+  assert.equal((await res.json()).error, 'ai_unconfigured');
+  assert.equal(calls.filter(c => c[0] === 'reserveAskSlot').length, 0);
+});
+
+test('ask: BYPASS_SCAN_LIMIT → unmetered: no reservation, no release, allowanceReleased null', async () => {
+  process.env.BYPASS_SCAN_LIMIT = 'true';
+  anthropic = FAILS['every model fails (529)'].model;
+  const body = await (await askPost({})).json();
+  assert.equal(body.allowanceReleased, null);
+  assert.equal(calls.filter(c => /AskSlot/.test(c[0])).length, 0);
+});
+
+// KI-31: documented existing behaviour (not changed without owner approval).
+test('ask: quota DB error fails open (KI-31) and is logged; a later failure has nothing to release', async () => {
   reserveThrows = true;
   const res = await askPost({});
   assert.equal(res.status, 200);
-  assert.ok(logs.some(l => l.includes('reserveAskSlot DB error')));
+  assert.ok(logs.some(l => l.includes('reserveAskSlot DB error') && l.includes('KI-31')));
+  calls = []; anthropic = FAILS['every model fails (529)'].model;
+  const body = await (await askPost({})).json();
+  assert.equal(body.allowanceReleased, null, 'nothing was charged, so nothing is claimed');
+  assert.equal(releases().length, 0);
 });
 
 // ── 5. Scan limits ───────────────────────────────────────────────────────────

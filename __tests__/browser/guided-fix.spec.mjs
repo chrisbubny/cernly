@@ -233,3 +233,22 @@ test('Guided Fix inline Ask sends the selected finding scope (finding-specific c
     if ('findingFingerprintId' in b) expect(b.findingFingerprintId).toBe('lh:lcp-breakdown-insight');
   }
 });
+
+// ── D8: Guided Fix inline Ask failures ────────────────────────────────────────
+test('inline Ask: a 503 shows an error banner (not an assistant answer); Retry resends the question that failed', async ({ page }) => {
+  let n = 0;
+  const unavailable = { error: 'ai_unavailable', message: 'Ask Cernly is temporarily unavailable. Please try again in a moment.', retryable: true, allowanceReleased: true };
+  const { calls } = await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)),
+    ask: (b, route) => (++n === 1 ? route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify(unavailable) }) : ok(route, { answer: 'Inline answer.' })) });
+  const drawer = await toFixStep(page, 'Developer');
+  await drawer.getByRole('button', { name: 'Ask Cernly', exact: true }).first().click();
+  const input = page.getByPlaceholder('Ask a follow-up question…');
+  await input.fill('Where is the preload tag added?');
+  await input.press('Enter');
+  await expect(page.getByText('Ask Cernly is temporarily unavailable. Please try again in a moment.')).toBeVisible();
+  await expect(page.getByText('Where is the preload tag added?')).toHaveCount(0);   // failed question not left in the thread as asked
+  await page.getByRole('button', { name: 'Retry' }).last().click();
+  await expect(page.getByText('Inline answer.')).toBeVisible();
+  expect(calls.ask.at(-1).question).toBe('Where is the preload tag added?');
+  expect(JSON.stringify(calls.ask.at(-1).messages)).not.toContain('temporarily unavailable');
+});

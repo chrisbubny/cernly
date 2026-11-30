@@ -18,7 +18,7 @@ mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => {
 mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   getReport: async () => storedReport(), getReportBySlug: async () => storedReport(),
   getRecommendationsByReport: async () => record('recommendations', [recommendation]),
-  reserveAskSlot: async () => record('quota', { allowed: true, count: 1, limit: 100 }),
+  releaseAskSlot: async () => true, reserveAskSlot: async () => record('quota', { allowed: true, count: 1, limit: 100 }),
   ensureGuidanceColumns: async () => record('schema'),
   getGuidancePlan: async () => record('cacheRead', cached),
   setGuidancePlanEntry: async () => { record('cacheWrite'); return true; },

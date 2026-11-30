@@ -21,7 +21,7 @@ let report, recs, sent;
 mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'owner' }) } });
 mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   getReportBySlug: async () => structuredClone(report), getReport: async () => structuredClone(report),
-  getRecommendationsByReport: async () => structuredClone(recs), reserveAskSlot: async () => ({ allowed: true }),
+  getRecommendationsByReport: async () => structuredClone(recs), releaseAskSlot: async () => true, reserveAskSlot: async () => ({ allowed: true }),
 } });
 
 const { buildAskDrawerContext, buildAskRequestBody } = await import('../lib/ask-context.js');

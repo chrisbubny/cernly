@@ -146,6 +146,27 @@ const MODEL_PREFERENCE = [
 | 403 | Abort loop (permissions) |
 | Other 4xx | Abort loop |
 
+#### Responses and allowance (Step 2 PR 3 — D8, KI-18; ADR-025)
+
+| Outcome | HTTP | Body | Allowance |
+|---|---|---|---|
+| Answer | 200 | `{ answer }` | reserved slot consumed |
+| Not signed in / invalid input / finding not in report | 401 / 400 / 422 | `{ error, … }` | never reserved |
+| Monthly limit reached | 429 | `{ error: 'ask_limit_reached', message, used, limit }` | not charged |
+| No API key configured | 500 | `{ error: 'ai_unconfigured', retryable: false }` | never reserved |
+| Every model failed (timeout, network, 429/5xx/529, empty answer) | **503** | `{ error: 'ai_unavailable', message, retryable: true, allowanceReleased, _debug }` | released |
+| Provider rejected the request (401/403/other 4xx) | 500 | `{ error: 'ai_request_rejected', retryable: false, allowanceReleased, _debug }` | released |
+| Unexpected error | 500 | `{ error: 'ask_failed', retryable: true, allowanceReleased, _debug }`, or a thrown 500 | released |
+
+- No failure is returned as `answer`. Clients show failures as failures (`interpretAskResponse`),
+  offer Retry when `retryable`, and say the request didn't count only when
+  `allowanceReleased === true`.
+- Release is atomic (`releaseAskSlot`: one UPDATE on the charged month, never below zero) and at
+  most once per request (`lib/ask-allowance.js`). A retry is a new request with its own slot.
+- Failed turns are marked `failed` on the client and excluded from the history sent as model
+  context (`askHistory`); the route also drops any turn marked `failed`.
+- Quota store unavailable → the request proceeds unmetered (KI-31, unchanged).
+
 #### Context assembly
 
 1. Load report from DB by `reportId`
