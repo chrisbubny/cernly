@@ -10,7 +10,7 @@ is broken or fixed. The decision behind it is ADR-018.
 | `npm test` | Every test file under `__tests__/` and `lib/__tests__/`, with the fixed environment below, compared test-by-test with `__tests__/known-failures.json` |
 | `npm test -- guidance ask` | Only files whose path contains a filter |
 | `npm test -- --json` | Machine-readable results |
-| `npm test -- --with-db` | Also runs `ask-quota-integration.mjs` (real PostgreSQL; **never** point it at production) |
+| `npm test -- --with-db` | Also runs the real-PostgreSQL tests (`NEEDS_DB` in `scripts/run-tests.mjs`). Local databases only — each refuses a non-localhost host; **never** point it at production. **Release requirement** — see [Database-backed tests](#database-backed-tests-release-requirement) |
 | `npm run test:browser` | **Required.** Playwright suite in `__tests__/browser/` against the bundled production `ReportClient`. Fails if the browser is unavailable, if any test fails, or if any test is skipped (each skipped test is listed by name). See [Browser tests](#browser-tests) |
 | `npm run test:browser -- guided-fix` | Only matching spec files/titles. `-- --allow-skipped` reports skips without failing (local iteration only) |
 | `npm run test:all` | `npm test && npm run test:browser` — the full required run before completion |
@@ -127,8 +127,30 @@ style *is* the state (the tab bar marks the active tab only by `font-weight: 800
 | Findings / recommendations / Action Plan | `finding-rec-architecture`, `group-key-regression`, `fixcard-rec-matching`, `action-plan-category-pills`, `enrichment-evidence-regression`, `action-plan-dedup`, `lib/__tests__/recommendations`, `items-persistence`, `lib/__tests__/milestone1` (incl. KI-27) · browser: `report-ui` |
 | Guided Fix / guidance | `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `work-items-progress-contract` (KI-26), `investigations/lcp-breakdown-repro` (characterization) · browser: `guided-fix` |
 | Ask | `ask-api-resilience`, `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (quota, KI-18) · browser: `guided-fix`, `report-ui` (drawer) |
-| Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits), `admin-migrate-removed` (no HTTP migration endpoint or literal route secrets; migration 005 — KI-30) · browser: `report-ui` (verification banner) |
+| Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits), `http-migration-endpoints-removed` (no HTTP schema endpoints, DDL in routes or literal route secrets; migrations 000/005 — KI-30, KI-34) · DB: `migrate-db` (runner initialises a fresh database and upgrades a production-shaped one to the identical structure; lock timeout) · browser: `report-ui` (verification banner) |
 | Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection`, `ai-summary-token-budget` |
 | PDF | `pdf-phase1`, `pdf-phase3-fixes`, `pdf-render-parity`, `pdf-route-evidence` |
 | Tooling | `diagnose-guidance-script.test.mjs` · browser harness: `__tests__/browser/` (`npm run test:browser`) |
 | Real DB (opt-in) | `ask-quota-integration` |
+
+## Database-backed tests (release requirement)
+
+Mocked tests cannot show SQL behaviour: atomicity, row locks, `ON CONFLICT`, JSONB
+operators, NULL semantics, constraint and lock behaviour. Every release that changes
+any of the following must pass `npm test -- --with-db` against a local PostgreSQL
+**before review**, and the PR must quote its summary line:
+
+- persistence (`lib/store.js` queries, JSONB shapes stored in existing columns)
+- quota and allowance (`ask_usage`, reservations, releases)
+- caching (guidance cache entries, leases)
+- concurrency (anything relying on row locks, advisory locks or conditional UPDATEs)
+- schema (`scripts/migrate.js`)
+
+A change in these areas also needs a database-backed regression test of its own (a
+file matched by `NEEDS_DB`), not only a mocked one. Database-backed passes still do
+not establish production state; they run locally and in no CI.
+
+Local database: any PostgreSQL >= 14 on localhost.
+`DATABASE_URL=postgres://...@localhost:<port>/defaultdb npm run migrate` creates schema
+`app` and everything in it (migration `000_baseline_schema`); no app request or HTTP
+endpoint is needed.

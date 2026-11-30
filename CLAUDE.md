@@ -75,7 +75,7 @@ BYPASS_SCAN_LIMIT=true       # Skips monthly scan enforcement — dev/test only 
 
 **Technology:** PostgreSQL, accessed via the `pg` package. Connection string: `DATABASE_URL`.
 
-**Schema baseline** (`db/schema.sql`): defines `reports` and `subscriptions` tables.
+**Schema baseline:** migration `000_baseline_schema` in `scripts/migrate.js` (`db/schema.sql` is historical and applied by nothing).
 
 **All database access lives in `lib/store.js`** (37 KB). All DB-touching code should go through its exported functions — never raw SQL outside that file.
 
@@ -253,10 +253,11 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 1. Run `npm run lint` and `npm run build`.
 2. Run `npm test` (or `npm test -- <filter>` while iterating; the full run before completion) and report its summary line.
 3. Run `npm run test:browser` (required; §8) and report its summary line. `npm run test:all` runs both.
-4. Verify affected API contracts.
-5. Verify the user journey in a running application when environment permits.
-6. Confirm deployment status if access exists.
-7. Explicitly identify anything that could not be verified.
+4. **Persistence, quota, caching, concurrency or schema changes:** run `npm test -- --with-db` on a local PostgreSQL, report its summary line, and add a database-backed regression test (docs/testing.md, Database-backed tests). Required before review.
+5. Verify affected API contracts.
+6. Verify the user journey in a running application when environment permits.
+7. Confirm deployment status if access exists.
+8. Explicitly identify anything that could not be verified.
 
 **A passing unit test, successful build, or clean commit does NOT establish that a feature works in production.**
 
@@ -271,6 +272,7 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 - **Never weaken a test to make it pass.** Register superseded assertions with a diagnosis; fix fixtures only when they contradict an external contract.
 - Mocked passes do not establish live AI behavior (`npm run test:guidance-live`) or production state.
 - **Browser tests:** `npm run test:browser` (Playwright, `__tests__/browser/`) renders the production `ReportClient`/`GuidedFix` with `/api/*` answered from fixtures. It is required: it fails if the browser is unavailable or any test is skipped. `npm test` does not run it and says so in its summary. It does not cover server routes, auth, the DB or live AI.
+- **Database-backed tests** (`npm test -- --with-db`, local PostgreSQL only) are a release requirement for persistence, quota, caching, concurrency and schema changes (§7).
 - Do not claim tests passed unless they were executed; report the harness summary line.
 
 **Browser-covered (fixtures, not production):** Action Plan chip → rec-level Ask context (`recFingerprint`, no `findingFingerprintId` — ADR-008; finding-level scope applies to the Guided Fix inline Ask opened from a Findings row); Guided Fix initialization per persona; availability states and the Verify gating defect (KI-4); progress persistence (fails — KI-26); verification banner; Ask drawer.
