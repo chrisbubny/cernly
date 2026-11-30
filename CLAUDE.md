@@ -103,8 +103,9 @@ ensureGuidanceColumns()
 - `002_create_ask_usage` — creates `ask_usage (user_id, month, ask_count)` table for Ask Cernly quota; uses `CREATE TABLE IF NOT EXISTS` so it is safe to run even if the table was previously created by runtime code
 - `003_add_rec_type_column` — `recommendations.rec_type` (`'group' | 'finding'`, default `'group'`). Required by `saveRecommendations`; nothing adds it at runtime
 - `004_create_site_preferences` — user-confirmed platform overrides per site
+- `005_add_report_insight_columns` — `reports.ai_insights`, `reports.ux_annotations` (JSONB). Previously added only by the removed `/api/admin/migrate` endpoint; a no-op where they already exist
 
-Production application of 003/004 is **unverified** in this document — check `schema_migrations`.
+Production application of 003–005 is **unverified** in this document — check `schema_migrations`.
 
 **⚠️ Migrations are NOT run automatically on DigitalOcean deploy.**
 
@@ -130,6 +131,8 @@ There is no `.do/app.yaml` pre-deploy hook, no `prestart` npm hook, and DigitalO
    ```
 
 **Never assume a committed migration has been applied to production.** Always verify via `schema_migrations` after running.
+
+**No HTTP migration endpoints.** Schema changes go through `npm run migrate` only. The former `GET /api/admin/migrate` route (hardcoded secret in a public repository, DDL over HTTP) was removed (KI-30); `__tests__/admin-migrate-removed.test.mjs` guards against its return and against literal secrets in API routes. `app/api/init-db` is still an env-secret-protected HTTP DDL endpoint — see KI-34.
 
 ### Key tables and columns
 
