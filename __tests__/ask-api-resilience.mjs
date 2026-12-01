@@ -18,8 +18,7 @@
  *   + model chain order matches CLAUDE.md §5; reqId is a unique log key
  *
  * Newly exposed (characterization; flip when fixed):
- *   KI-17: `_debug.lastErr` / `_debug.error` carry raw error messages to the
- *          browser (CLAUDE.md §9 forbids exception text in _debug).
+ *   KI-17 (fixed in Step 2 PR 1): `_debug` carries fixed codes only — asserted below.
  *   KI-18: an Ask slot is reserved before generation and not released when
  *          every model fails, so a failed answer consumes allowance.
  */
@@ -124,11 +123,41 @@ test('reqId is a unique, log-searchable key on error responses', async () => {
   assert.equal(ids.size, 20);
 });
 
-test('KI-17 (characterization): raw error text reaches _debug.lastErr', async () => {
+// KI-17 fixed (Step 2 PR 1): _debug carries fixed codes only; detail stays in server logs.
+const DEBUG_KEYS = new Set(['reqId', 'stage', 'status', 'errorType', 'lastFailure', 'lastStatus']);
+const assertSafeDebug = (d, secret) => {
+  for (const k of Object.keys(d)) assert.ok(DEBUG_KEYS.has(k), `unexpected _debug key ${k}`);
+  assert.ok(!JSON.stringify(d).includes(secret), `_debug leaks ${secret}`);
+};
+
+test('KI-17: network error → _debug has a failure code, not the error text', async () => {
   script = [() => { throw new Error('connect ECONNREFUSED 10.0.0.5:443'); }];
   const body = await (await ask()).json();
-  assert.match(body._debug.lastErr, /ECONNREFUSED 10\.0\.0\.5/);
-  // When fixed: _debug carries a stage/status code only; detail goes to server logs.
+  assert.deepEqual({ stage: body._debug.stage, lastFailure: body._debug.lastFailure }, { stage: 'all_models_failed', lastFailure: 'network_error' });
+  assertSafeDebug(body._debug, 'ECONNREFUSED');
+});
+
+test('KI-17: provider error message never reaches _debug; its type identifier does', async () => {
+  script = [() => new Response(JSON.stringify({ error: { type: 'overloaded_error', message: 'PROVIDER-SECRET-TEXT' } }), { status: 529 })];
+  const body = await (await ask()).json();
+  assert.equal(body._debug.lastFailure, 'status_529');
+  assert.equal(body._debug.lastStatus, 529);
+  assert.equal(body._debug.errorType, 'overloaded_error');
+  assertSafeDebug(body._debug, 'PROVIDER-SECRET-TEXT');
+});
+
+test('KI-17: a non-identifier error type is replaced, never echoed', async () => {
+  script = [() => new Response(JSON.stringify({ error: { type: 'Bad thing <script>' } }), { status: 401 })];
+  const body = await (await ask()).json();
+  assert.equal(body._debug.stage, 'anthropic_error');
+  assert.equal(body._debug.errorType, 'unknown');
+});
+
+test('KI-17: timeout and empty content map to fixed codes', async () => {
+  script = [timeout];
+  assert.equal((await (await ask()).json())._debug.lastFailure, 'timeout');
+  calls = []; script = [() => Response.json({ stop_reason: 'end_turn', content: [{ type: 'text', text: '   ' }] })];
+  assert.equal((await (await ask()).json())._debug.lastFailure, 'empty_content');
 });
 
 test('KI-18 (characterization): a fully failed answer still consumes an Ask slot', async () => {

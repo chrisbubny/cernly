@@ -36,10 +36,22 @@ plans can outlive an outage.
 
 ## Security and logging
 
-| ID | P | Issue | Verified by |
-|---|---|---|---|
-| KI-17 | P2 | **New in Phase 0.** `/api/ask` returns raw error text to the browser: `_debug.lastErr` holds the last network/model error message, and `_debug.error` (`unexpected_error`) holds `e.message`. CLAUDE.md §9 forbids exception text in `_debug`. | char. test `ask-api-resilience` |
-| KI-24 | P2 | **New in Phase 0.** AI output is partly logged: `lib/guidance.js` logs the first 200 chars of model output on JSON parse failure, and `runAssessment` logs a `raw_preview`. That conflicts with the standing rule never to log AI responses. | `lib/guidance.js` l.676, `lib/analyzers/ai.js` |
+KI-17 (raw error text in `_debug`) and KI-24 (model output and provider bodies in logs)
+were fixed in Step 2 PR 1 (`fix/ai-error-privacy`); see CLAUDE.md §9.
+
+KI-30 (public `GET /api/admin/migrate` accepting a secret committed to this public
+repository) was fixed by removing the endpoint — security PR #11
+(`security/remove-admin-migrate`, merged into this stack's base). Schema changes go
+through `npm run migrate` only; migration 005 now owns the two columns the endpoint
+used to add. The old value remains in git history and must be treated as exposed:
+rotation and log review are outside the repository (see PR #11). Guarded by
+`http-migration-endpoints-removed` and, on real PostgreSQL, `migrate-db`.
+
+KI-34 (`GET /api/init-db`: HTTP DDL behind a query-string secret, raw DB errors
+returned) was fixed in the same PR by removing the endpoint. Migration
+`000_baseline_schema` now creates everything it did, so `npm run migrate` alone
+initialises a fresh database (production order and steps:
+`docs/runbooks/production-migrations.md`).
 
 ## Product and contract discrepancies
 

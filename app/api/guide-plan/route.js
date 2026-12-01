@@ -9,6 +9,7 @@ import {
 } from '@/lib/store';
 import { generateGuidancePlan, derivePlanFingerprint } from '@/lib/guidance';
 import { authorizeReport } from '@/lib/report-access';
+import { safeErrorSummary } from '@/lib/ai-log-safety';
 
 // 'cms-admin' is the canonical value the frontend sends; 'cms' is a legacy alias
 const VALID_PERSONAS = new Set(['owner', 'cms-admin', 'cms', 'developer']);
@@ -179,7 +180,7 @@ export async function POST(request) {
     const updatedMap = { ...freshPersonas, [personaKey]: plan };
     await setGuidancePlan(recFingerprint, userId, report.id, updatedMap);
   } catch (e) {
-    console.error('[guide-plan] failed to cache plan:', e.message);
+    console.error(`[guide-plan] failed to cache plan: ${safeErrorSummary(e)}`);
     // Return the plan even if caching fails
   }
 

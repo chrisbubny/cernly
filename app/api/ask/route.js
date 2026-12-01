@@ -6,6 +6,7 @@ import { auth } from '@clerk/nextjs/server';
 import { getRecommendationsByReport, reserveAskSlot } from '@/lib/store';
 import { buildScoreLines } from '@/lib/scoring';
 import { estimateCost } from '@/lib/ai-cost';
+import { safeErrorType, safeErrorSummary } from '@/lib/ai-log-safety';
 import { authorizeReport } from '@/lib/report-access';
 
 // POST /api/ask
@@ -95,7 +96,7 @@ export async function POST(request) {
       reservation = await reserveAskSlot(userId);
     } catch (e) {
       // DB unavailable — fail open (don't block the user) but log loudly
-      console.error(`[Ask API] [${reqId}] reserveAskSlot DB error — proceeding without quota check: ${e.message}`);
+      console.error(`[Ask API] [${reqId}] reserveAskSlot DB error — proceeding without quota check: ${safeErrorSummary(e)}`);
       reservation = null;
     }
     if (reservation && !reservation.allowed) {
@@ -152,7 +153,7 @@ export async function POST(request) {
           report.recommendations = recs || [];
           console.log(`[Ask API] [${reqId}] fetched ${report.recommendations.length} recommendations`);
         } catch (recErr) {
-          console.error(`[Ask API] [${reqId}] getRecommendationsByReport failed: ${recErr.message}`);
+          console.error(`[Ask API] [${reqId}] getRecommendationsByReport failed: ${safeErrorSummary(recErr)}`);
           report.recommendations = [];
         }
 
@@ -328,7 +329,7 @@ ${focusBlock}${elementBlock}${focusRecBlock}${stepBlock}${assessmentBlock}${recs
       }
     } catch (contextErr) {
       // Surface DB and context-build failures — previously these were swallowed silently.
-      console.error(`[Ask API] [${reqId}] Context build failed at stage=${contextStage}: ${contextErr.message}`);
+      console.error(`[Ask API] [${reqId}] Context build failed at stage=${contextStage}: ${safeErrorSummary(contextErr)}`);
       return NextResponse.json({ error: 'Report context is unavailable. Please try again.' }, { status: 503 });
     }
   }
@@ -404,7 +405,9 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
   }
 
   try {
-    let lastErr  = '';
+    // Last failure as a fixed code (never provider text or model output; KI-17/KI-24).
+    let lastFailure = null;   // 'empty_content' | 'status_<n>' | 'timeout' | 'network_error'
+    let lastErrorType = null; // provider error.type identifier, when one was returned
     let lastStatus = null;
 
     for (const model of MODEL_PREFERENCE) {
@@ -441,34 +444,31 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
             // No further counter write needed here.
             return NextResponse.json({ answer: text });
           }
-          // 200 OK but empty content — log full response for diagnosis
+          // 200 OK but empty content — log metadata only (never the response body).
           const stopReason = data.stop_reason || 'unknown';
           console.error(
             `[Ask API] [${reqId}] empty content from model=${model} ` +
             `stop_reason=${stopReason} ` +
-            `response=${JSON.stringify(data).slice(0, 500)}`
+            `block_types=${(data.content || []).map(b => b?.type).join(',') || 'none'} ` +
+            `output_tokens=${data.usage?.output_tokens ?? 'unknown'}`
           );
-          lastErr = `model ${model} returned empty content (stop_reason=${stopReason})`;
+          lastFailure = 'empty_content';
           continue; // try next model
         }
 
-        // Non-200 — read the error body for diagnosis
-        const errBody = await res.text().catch(() => '');
-        let errType = '';
-        try {
-          const parsed = JSON.parse(errBody);
-          errType = parsed?.error?.type || parsed?.type || '';
-        } catch {}
+        // Non-200 — only the provider's error type identifier is kept (KI-24).
+        const errBody = await res.json().catch(() => ({}));
+        const errType = safeErrorType(errBody?.error?.type || errBody?.type);
 
         console.error(
           `[Ask API] [${reqId}] model=${model} status=${res.status} ` +
-          `errorType=${errType || 'unknown'} ` +
-          `body=${errBody.slice(0, 300)}`
+          `errorType=${errType}`
         );
+        lastFailure = `status_${res.status}`;
+        lastErrorType = errType;
 
         if (RETRIABLE_STATUSES.has(res.status)) {
           // Model unavailable, rate-limited, or server-side overload — try next
-          lastErr = `${res.status} (${errType || 'retriable'}) from ${model}`;
           continue;
         }
 
@@ -483,13 +483,13 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
         });
 
       } catch (modelErr) {
-        lastErr = modelErr.message;
+        lastFailure = modelErr.name === 'TimeoutError' ? 'timeout' : 'network_error';
         if (modelErr.name === 'TimeoutError') {
           console.error(`[Ask API] [${reqId}] timeout on model=${model} after 25s`);
           // Timeout is model-specific; try remaining models before giving up
           continue;
         }
-        console.error(`[Ask API] [${reqId}] fetch error on model=${model}: ${modelErr.message}`);
+        console.error(`[Ask API] [${reqId}] fetch error on model=${model}: ${safeErrorSummary(modelErr)}`);
         // Network-level error — try next model
       }
     }
@@ -497,19 +497,21 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
     // All models exhausted
     console.error(
       `[Ask API] [${reqId}] all models failed ` +
-      `lastErr=${lastErr} ` +
+      `lastFailure=${lastFailure} ` +
       `lastStatus=${lastStatus}`
     );
     return NextResponse.json({
       answer: 'Something went wrong — please try again.',
-      _debug: { reqId, stage: 'all_models_failed', lastErr, lastStatus },
+      _debug: { reqId, stage: 'all_models_failed', lastFailure, lastStatus, ...(lastErrorType ? { errorType: lastErrorType } : {}) },
     });
 
   } catch (e) {
-    console.error(`[Ask API] [${reqId}] unexpected outer error: ${e.message}`);
+    // Class name and system code only (CLAUDE.md §9): an exception message here can quote
+    // model output (JSON.parse), DB values or request content, so it never reaches the log.
+    console.error(`[Ask API] [${reqId}] unexpected outer error: ${safeErrorSummary(e)}`);
     return NextResponse.json({
       answer: 'Something went wrong — please try again.',
-      _debug: { reqId, stage: 'unexpected_error', error: e.message },
+      _debug: { reqId, stage: 'unexpected_error' },
     });
   }
 }
