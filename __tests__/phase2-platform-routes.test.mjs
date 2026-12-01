@@ -6,7 +6,7 @@ const rec={fingerprint:'js-overhead',evidence:{tbt:'120 ms'},actions:[]};
 mock.module('@clerk/nextjs/server',{namedExports:{auth:async()=>({userId:'owner'})}});
 mock.module(new URL('../lib/store.js',import.meta.url).href,{namedExports:{
   getReport:async()=>structuredClone(report),getReportBySlug:async()=>structuredClone(report),
-  getRecommendationsByReport:async()=>[rec],reserveAskSlot:async()=>({allowed:true}),
+  getRecommendationsByReport:async()=>[rec],releaseAskSlot: async () => true, reserveAskSlot:async()=>({allowed:true}),
   ensureGuidanceColumns:async()=>{},getGuidancePlan:async()=>cached,
   setGuidancePlanEntry:async(a,b,c,key,entry)=>{save={...(save||{}),[key]:entry};return true},claimGuidanceGeneration:async()=>true,releaseGuidanceGeneration:async()=>{},
 }});

@@ -46,7 +46,7 @@ const filters = args.filter(a => !a.startsWith('--'));
 
 // Files that are not tests, or need resources the harness does not provide.
 const NOT_TESTS = [/__tests__\/helpers\//, /__tests__\/browser\//, /alias-(hooks|loader)\.mjs$/];
-const NEEDS_DB = [/ask-quota-integration\.mjs$/, /guidance-cache-db\.mjs$/, /migrate-db\.mjs$/];
+const NEEDS_DB = [/ask-quota-integration\.mjs$/, /guidance-cache-db\.mjs$/, /ask-allowance-db\.mjs$/, /migrate-db\.mjs$/];
 
 function discover() {
   const out = [];

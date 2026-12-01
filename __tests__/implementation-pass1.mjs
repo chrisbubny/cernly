@@ -21,7 +21,7 @@ let report, sent;
 mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'owner' }) } });
 mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   getReportBySlug: async () => structuredClone(report), getReport: async () => structuredClone(report),
-  getRecommendationsByReport: async () => [], reserveAskSlot: async () => ({ allowed: true, count: 1, limit: 100 }),
+  getRecommendationsByReport: async () => [], releaseAskSlot: async () => true, reserveAskSlot: async () => ({ allowed: true, count: 1, limit: 100 }),
 } });
 const { POST } = await import('../app/api/ask/route.js');
 const { runLighthouse } = await import('../lib/analyzers/lighthouse.js');

@@ -30,6 +30,7 @@ mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   getReportBySlug: async () => structuredClone(report), getReport: async () => structuredClone(report),
   getRecommendationsByReport: async () => { maybeThrow('getRecommendationsByReport'); return []; },
   reserveAskSlot: async () => { maybeThrow('reserveAskSlot'); return { allowed: true, count: 1, limit: 100 }; },
+  releaseAskSlot: async () => true,
 } });
 const { POST: askPOST } = await import('../app/api/ask/route.js');
 const { generateGuidancePlan } = await import('../lib/guidance.js');

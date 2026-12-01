@@ -31,7 +31,7 @@ mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   getReportBySlug: async slug => { storeCalls.push(['getReportBySlug', slug]); return slug === SLUG ? structuredClone(report) : null; },
   getReport: async id => { storeCalls.push(['getReport', id]); if (typeof id === 'string' && !/^\d+$/.test(id)) throw new Error('invalid input syntax for type integer'); return structuredClone(report); },
   getRecommendationsByReport: async id => { storeCalls.push(['getRecommendationsByReport', id]); return structuredClone(recs); },
-  reserveAskSlot: async () => ({ allowed: true }),
+  releaseAskSlot: async () => true, reserveAskSlot: async () => ({ allowed: true }),
 } });
 for (const m of ['log', 'warn', 'error']) mock.method(console, m, () => {});
 

@@ -247,6 +247,20 @@ Step 2 PR 2, 2026-11-29 (KI-16; owner decision D9). Amends ADR-006.
   `guidance-cache-db` (real PostgreSQL, `--with-db`), `guidance-truncation-regression`,
   browser `guided-fix.spec.mjs`.
 
+### ADR-025 — No usable answer, no charge; failures are never answers · Active
+Step 2 PR 3, 2026-11-29 (KI-18; owner decisions D6, D8).
+- **Decision:** `/api/ask` reserves one slot atomically before the model call and releases it
+  when no usable answer is delivered — once per request, on the month charged
+  (`releaseAskSlot`; `lib/ask-allowance.js` state machine). Temporary AI failures return 503;
+  provider rejections and unexpected errors 500; auth/validation/allowance keep 401/400/422/429.
+  No failure is returned as `answer`, shown as an assistant answer, or sent back as context.
+- **Not changed:** quota fail-open when the store is unavailable (KI-31).
+- **Modules:** `lib/store.js`, `lib/ask-allowance.js`, `app/api/ask/route.js`,
+  `lib/ask-context.js` (`interpretAskResponse`, `askHistory`), `ReportClient.js`, `GuidedFix.js`.
+- **Enforced by:** `lib/__tests__/ask-allowance` (idempotency incl. 50 concurrent cleanup calls),
+  `release1-runtime-auth`, `ask-api-resilience`, `lib/__tests__/ask-client-failures`,
+  `ask-allowance-db` (real PostgreSQL), browser `report-ui` (Ask failures), `guided-fix`.
+
 ### ADR-019 — Finding catalog: severity separate from remediation eligibility · Accepted (Phase 1)
 Owner review 2026-11-29.
 - **Decision:**

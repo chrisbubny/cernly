@@ -3,10 +3,11 @@ import { canonicalFindingId } from '@/lib/finding-audits';
 import { formatEvidenceItems } from '@/lib/scan-evidence';
 import { NextResponse } from 'next/server';
 import { auth } from '@clerk/nextjs/server';
-import { getRecommendationsByReport, reserveAskSlot } from '@/lib/store';
+import { getRecommendationsByReport, reserveAskSlot, releaseAskSlot } from '@/lib/store';
 import { buildScoreLines } from '@/lib/scoring';
 import { estimateCost } from '@/lib/ai-cost';
 import { safeErrorType, safeErrorSummary } from '@/lib/ai-log-safety';
+import { createAskReservation } from '@/lib/ask-allowance';
 import { authorizeReport } from '@/lib/report-access';
 
 // POST /api/ask
@@ -77,26 +78,36 @@ export async function POST(request) {
   }
   // ── End pre-quota finding validation ─────────────────────────────────────────
 
+  // No key: nothing can be answered, so nothing is reserved (D8: honest 500, not a 200 answer).
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) {
+    console.error(`[Ask API] [${reqId}] ANTHROPIC_API_KEY not configured — aborting`);
+    return NextResponse.json(
+      { error: 'ai_unconfigured', message: "Ask Cernly isn't available right now.", retryable: false, _debug: { reqId, stage: 'no_api_key' } },
+      { status: 500 },
+    );
+  }
+
   // ── Ask usage ceiling (all plans) ────────────────────────────────────────────
-  // Atomic quota reservation: increment the counter first, then check whether
-  // the new value exceeds the ceiling.  Both steps happen in a single DB
-  // round-trip (INSERT … ON CONFLICT DO UPDATE … RETURNING), eliminating the
-  // race window that existed between a pre-flight read and a post-success write.
+  // Atomic reservation before the model call (lib/store.js reserveAskSlot): one
+  // INSERT … ON CONFLICT DO UPDATE … WHERE ask_count < limit, never above the limit.
   //
-  // Failed AI calls are NOT refunded — the slot is consumed on reservation.
-  // This prevents unlimited free retries from hammering the Anthropic API.
+  // KI-18 / D6: when no usable answer is delivered, the reservation is released on
+  // the month it was charged (lib/ask-allowance.js: at most one release per request).
+  //
+  // KI-31: if the quota store is unavailable the request proceeds unmetered (fail
+  // open). Deliberate existing behaviour; not changed without owner approval.
   //
   // BYPASS_SCAN_LIMIT=true skips enforcement for dev/test; must never be set
   // in production.
   const bypassAskLimit = process.env.BYPASS_SCAN_LIMIT === 'true';
-  let askSlotReserved = false;
+  let reservation = null;
   if (!bypassAskLimit) {
-    let reservation;
     try {
       reservation = await reserveAskSlot(userId);
     } catch (e) {
       // DB unavailable — fail open (don't block the user) but log loudly
-      console.error(`[Ask API] [${reqId}] reserveAskSlot DB error — proceeding without quota check: ${safeErrorSummary(e)}`);
+      console.error(`[Ask API] [${reqId}] reserveAskSlot DB error — proceeding without quota check (KI-31): ${safeErrorSummary(e)}`);
       reservation = null;
     }
     if (reservation && !reservation.allowed) {
@@ -114,19 +125,29 @@ export async function POST(request) {
         { status: 429 }
       );
     }
-    askSlotReserved = true;
-    console.log(
-      `[Ask API] [${reqId}] ask_slot_reserved count=${reservation?.count ?? '?'}/${reservation?.limit ?? '?'}`
-    );
+    if (reservation) {
+      console.log(`[Ask API] [${reqId}] ask_slot_reserved count=${reservation.count}/${reservation.limit}`);
+    }
   }
+  const allowance = createAskReservation({
+    userId, reservation, releaseFn: releaseAskSlot,
+    log: m => console.log(`[Ask API] [${reqId}] ${m}`),
+  });
   // ── End Ask usage ceiling ────────────────────────────────────────────────────
 
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) {
-    console.error(`[Ask API] [${reqId}] ANTHROPIC_API_KEY not configured — aborting`);
-    return NextResponse.json({ answer: "AI assistant isn't available right now — API key not configured." });
-  }
+  // Every path below that does not deliver an answer releases the reservation.
+  // `failure()` releases first so the response can say whether it counted; the
+  // finally block is the safety net for thrown errors (a second release is a no-op).
+  const failure = async (status, error, baseMessage, { retryable, debug }) => {
+    const released = await allowance.release(debug?.stage || error);
+    const message = baseMessage + (released ? " This request didn't count toward your monthly allowance." : '');
+    return NextResponse.json(
+      { error, message, retryable, allowanceReleased: allowance.charged ? released : null, _debug: debug },
+      { status },
+    );
+  };
 
+  try {
   console.log(
     `[Ask API] [${reqId}] request ` +
     `reportId=${reportId || 'none'} ` +
@@ -359,7 +380,10 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
   }
 
   // Convert prior messages to Anthropic format
-  const priorMessages = messages.slice(-6).map(m => ({
+  // Turns the client marked as failed (D8) are display-only, never model context.
+  const priorMessages = (Array.isArray(messages) ? messages : [])
+    .filter(m => m && !m.failed && typeof m.content === 'string')
+    .slice(-6).map(m => ({
     role: m.role === 'assistant' ? 'assistant' : 'user',
     content: m.content,
   }));
@@ -438,10 +462,10 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
               `input_tokens=${inTok ?? 'unknown'} ` +
               `output_tokens=${outTok ?? 'unknown'}` +
               (estCostUsd != null ? ` est_cost_usd_estimate=${estCostUsd}` : '') +
-              (askSlotReserved ? ' quota_slot=consumed' : ' quota_slot=bypassed')
+              (allowance.charged ? ' quota_slot=consumed' : ' quota_slot=unmetered')
             );
-            // Quota slot was already consumed atomically by reserveAskSlot() above.
-            // No further counter write needed here.
+            // The answer is delivered: the reserved slot is used.
+            allowance.consume();
             return NextResponse.json({ answer: text });
           }
           // 200 OK but empty content — log metadata only (never the response body).
@@ -477,9 +501,10 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
         console.error(
           `[Ask API] [${reqId}] non-retriable error status=${res.status} on model=${model} — aborting loop`
         );
-        return NextResponse.json({
-          answer: 'Something went wrong — please try again.',
-          _debug: { reqId, stage: 'anthropic_error', status: res.status, errorType: errType },
+        // The service rejected our request (key/permissions/request): not temporary.
+        return await failure(500, 'ai_request_rejected', "Ask Cernly couldn't answer this request.", {
+          retryable: false,
+          debug: { reqId, stage: 'anthropic_error', status: res.status, errorType: errType },
         });
 
       } catch (modelErr) {
@@ -500,18 +525,24 @@ When RECOMMENDATION IN FOCUS, FOCUS FINDING, or FOCUS ELEMENT is present in the 
       `lastFailure=${lastFailure} ` +
       `lastStatus=${lastStatus}`
     );
-    return NextResponse.json({
-      answer: 'Something went wrong — please try again.',
-      _debug: { reqId, stage: 'all_models_failed', lastFailure, lastStatus, ...(lastErrorType ? { errorType: lastErrorType } : {}) },
+    // Temporary AI service failure (D8): 503, never a 200 presented as an answer.
+    return await failure(503, 'ai_unavailable', 'Ask Cernly is temporarily unavailable. Please try again in a moment.', {
+      retryable: true,
+      debug: { reqId, stage: 'all_models_failed', lastFailure, lastStatus, ...(lastErrorType ? { errorType: lastErrorType } : {}) },
     });
 
   } catch (e) {
     // Class name and system code only (CLAUDE.md §9): an exception message here can quote
     // model output (JSON.parse), DB values or request content, so it never reaches the log.
     console.error(`[Ask API] [${reqId}] unexpected outer error: ${safeErrorSummary(e)}`);
-    return NextResponse.json({
-      answer: 'Something went wrong — please try again.',
-      _debug: { reqId, stage: 'unexpected_error' },
+    return await failure(500, 'ask_failed', 'Something went wrong while answering. Please try again.', {
+      retryable: true,
+      debug: { reqId, stage: 'unexpected_error' },
     });
+  }
+  } finally {
+    // Safety net: anything that left without delivering an answer (including a
+    // thrown error while building the prompt) releases the slot. No-op otherwise.
+    if (allowance.state === 'held') await allowance.release('no_answer_delivered');
   }
 }

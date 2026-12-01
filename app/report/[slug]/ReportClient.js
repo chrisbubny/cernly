@@ -9,7 +9,7 @@ import { buildPriorityTasks, getImpact } from '@/lib/priority-tasks';
 import { buildRecMap, resolveIssueRec, resolveTaskWorkItem, workItemKey } from '@/lib/rec-map';
 import { FIX_STATUSES, effectiveStatusKey, tallyActionPlanStatuses } from '@/lib/fix-status';
 import { categoryLabel, coverageLimitations, noCategoryCompleted, ALL_CATEGORIES_UNAVAILABLE, NO_COVERAGE_HEADLINE, ACTION_PLAN_UNAVAILABLE_TITLE, ACTION_PLAN_UNAVAILABLE_BODY } from '@/lib/coverage-copy';
-import { buildAskDrawerContext, buildAskRequestBody } from '@/lib/ask-context';
+import { buildAskDrawerContext, buildAskRequestBody, interpretAskResponse } from '@/lib/ask-context';
 import GuidedFix from './GuidedFix';
 import AffectedElements from './AffectedElements';
 import ProgressTab from './ProgressTab';
@@ -1048,13 +1048,19 @@ function AskCernlyDrawer({ reportId, domain, onClose, initialContext, initialMes
 
   useEffect(() => { scrollToBottom(); }, [messages, scrollToBottom]);
 
-  async function send(text) {
+  // D8: only an HTTP 200 answer becomes an assistant message. A failure is shown as an
+  // error turn (with Retry when the server says so) and both the failed question and
+  // the error are marked `failed`, so askHistory() never sends them as model context.
+  async function send(text, { retrying = false } = {}) {
     const q = (text || input).trim();
     if (!q || loading) return;
     setInput('');
-    const updated = [...messages, { role: 'user', content: q }];
+    const base = retrying ? messages.filter(m => !m.failed) : messages;
+    const userMsg = { role: 'user', content: q };
+    const updated = [...base, userMsg];
     setMessages(updated);
     setLoading(true);
+    let outcome;
     try {
       const res = await fetch('/api/ask', {
         method: 'POST',
@@ -1066,18 +1072,17 @@ function AskCernlyDrawer({ reportId, domain, onClose, initialContext, initialMes
         })),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const userMsg = data.message
-          || (res.status === 422 ? 'The selected finding is no longer available in this report.'
-            : res.status === 429 ? 'You\'ve reached your Ask Cernly limit for this month.'
-            : res.status === 401 ? 'Sign in to use Ask Cernly.'
-            : 'Ask Cernly is temporarily unavailable — please try again shortly.');
-        setMessages(m => [...m, { role: 'assistant', content: userMsg }]);
-      } else {
-        setMessages(m => [...m, { role: 'assistant', content: data.answer || 'Ask Cernly couldn\'t generate a response — please try rephrasing your question.' }]);
-      }
+      outcome = interpretAskResponse(res.status, data);
     } catch {
-      setMessages(m => [...m, { role: 'assistant', content: 'Network error — please try again.' }]);
+      outcome = { kind: 'failure', message: "Couldn't reach Ask Cernly. Check your connection and try again.", retryable: true, allowanceReleased: null };
+    }
+    if (outcome.kind === 'answer') {
+      setMessages(m => [...m, { role: 'assistant', content: outcome.text }]);
+    } else {
+      setMessages(m => [
+        ...m.map(x => (x === userMsg ? { ...x, failed: true } : x)),
+        { role: 'assistant', content: outcome.message, failed: true, retryable: outcome.retryable, question: q },
+      ]);
     }
     setLoading(false);
   }
@@ -1134,16 +1139,32 @@ function AskCernlyDrawer({ reportId, domain, onClose, initialContext, initialMes
           padding: '14px 14px 8px', display: 'flex', flexDirection: 'column', gap: 10,
           scrollBehavior: 'smooth', overscrollBehavior: 'contain' }}>
           {messages.map((m, i) => (
+            m.role === 'assistant' && m.failed ? (
+              <div key={i} role="alert" data-ask-failure="" style={{ display: 'flex', alignItems: 'center', gap: 10,
+                background: '#fff0f2', border: '1px solid #f7c6cd', borderRadius: '3px 13px 13px 13px',
+                padding: '9px 13px', maxWidth: '86%', fontSize: 13, lineHeight: 1.55, color: '#9f1c2e' }}>
+                <span style={{ flex: 1 }}>{m.content}</span>
+                {m.retryable && i === messages.length - 1 && (
+                  <button onClick={() => send(m.question, { retrying: true })} disabled={loading}
+                    style={{ background: 'none', border: 0, padding: 0, color: '#7948f6', fontSize: 12,
+                      fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0 }}>
+                    Retry
+                  </button>
+                )}
+              </div>
+            ) : (
             <div key={i} style={{ display: 'flex', justifyContent: m.role === 'user' ? 'flex-end' : 'flex-start' }}>
               <div style={{ maxWidth: '86%', fontSize: 13, lineHeight: 1.65, padding: '9px 13px',
                 borderRadius: m.role === 'user' ? '13px 13px 3px 13px' : '3px 13px 13px 13px',
                 background: m.role === 'user' ? '#7948f6' : '#f4f5fb',
-                color: m.role === 'user' ? '#fff' : '#151621', wordBreak: 'break-word' }}>
+                color: m.role === 'user' ? '#fff' : '#151621', wordBreak: 'break-word',
+                opacity: m.failed ? 0.6 : 1 }}>
                 {m.role === 'assistant'
                   ? <AskMarkdown content={m.content} />
                   : m.content}
               </div>
             </div>
+            )
           ))}
           {loading && (
             <div style={{ display: 'flex' }}>

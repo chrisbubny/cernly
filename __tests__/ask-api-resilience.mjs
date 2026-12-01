@@ -19,18 +19,19 @@
  *
  * Newly exposed (characterization; flip when fixed):
  *   KI-17 (fixed in Step 2 PR 1): `_debug` carries fixed codes only — asserted below.
- *   KI-18: an Ask slot is reserved before generation and not released when
- *          every model fails, so a failed answer consumes allowance.
+ *   KI-18 (fixed in Step 2 PR 3): no usable answer → slot released once — asserted below.
+ *   D8: temporary AI failures are HTTP 503; provider rejections 500; never 200.
  */
 import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-let report, recs, recsThrow, calls, script, reservations;
+let report, recs, recsThrow, calls, script, reservations, releases;
 mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'owner' }) } });
 mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   getReportBySlug: async () => structuredClone(report), getReport: async () => structuredClone(report),
   getRecommendationsByReport: async () => { if (recsThrow) throw new Error('DB connection timeout'); return structuredClone(recs); },
-  reserveAskSlot: async () => { reservations++; return { allowed: true }; },
+  reserveAskSlot: async () => { reservations++; return { allowed: true, count: 1, limit: 100, month: '2026-11-01' }; },
+  releaseAskSlot: async (uid, month) => { releases.push([uid, month]); return true; },
 } });
 const { buildBaseRecommendations } = await import('../lib/recommendations.js');
 const { assignIssueFingerprintIds } = await import('../lib/scoring.js');
@@ -47,7 +48,7 @@ beforeEach(() => {
     items: [{ url: 'https://use.typekit.net/Omnes-Regular.ttf', label: 'Omnes-Regular.ttf', wastedMs: 60 }],
   }]) };
   recs = buildBaseRecommendations(report.issues, {});
-  recsThrow = false; calls = []; reservations = 0;
+  recsThrow = false; calls = []; reservations = 0; releases = [];
   script = [() => ok('Answer')];
   mock.method(console, 'error', () => {}); mock.method(console, 'log', () => {}); mock.method(console, 'warn', () => {});
   global.fetch = async (_u, o) => { const body = JSON.parse(o.body); calls.push(body); const step = script[Math.min(calls.length - 1, script.length - 1)]; return step(); };
@@ -75,6 +76,17 @@ for (const s of [401, 403]) {
     assert.equal(calls.length, 1);
     assert.equal(body._debug.stage, 'anthropic_error');
     assert.equal(body._debug.status, s);
+  });
+  test(`D8: ${s} from the provider → HTTP 500, not retryable, no answer field, allowance released`, async () => {
+    script = [() => status(s, 'authentication_error')];
+    const res = await ask();
+    assert.equal(res.status, 500);
+    const body = await res.json();
+    assert.equal(body.error, 'ai_request_rejected');
+    assert.equal(body.retryable, false);
+    assert.ok(!('answer' in body), 'a failure is never presented as an answer');
+    assert.equal(body.allowanceReleased, true);
+    assert.deepEqual(releases, [['owner', '2026-11-01']]);
   });
 }
 for (const s of [400, 404, 429, 503, 529]) {
@@ -109,9 +121,10 @@ test('6. invalid payloads never crash; all models tried; all-failed response', a
   for (const bad of [() => new Response('plain string', { status: 200 }), () => Response.json({ content: 'not an array' }), () => Response.json({ content: [{ type: 'image', source: {} }] }), () => Response.json(null)]) {
     calls = []; script = [bad];
     const res = await ask();
-    assert.equal(res.status, 200);
+    assert.equal(res.status, 503, 'D8: temporary AI failure');
     const body = await res.json();
     assert.equal(body._debug.stage, 'all_models_failed');
+    assert.ok(!('answer' in body));
     assert.equal(calls.length, 2, 'both models tried');
   }
 });
@@ -160,10 +173,22 @@ test('KI-17: timeout and empty content map to fixed codes', async () => {
   assert.equal((await (await ask()).json())._debug.lastFailure, 'empty_content');
 });
 
-test('KI-18 (characterization): a fully failed answer still consumes an Ask slot', async () => {
+// KI-18 fixed (Step 2 PR 3): a request that delivers no answer releases its slot, once.
+test('KI-18: every model failing → 503 and the reserved slot is released exactly once', async () => {
   script = [() => status(529)];
-  const body = await (await ask()).json();
-  assert.equal(body._debug.stage, 'all_models_failed');
+  const res = await ask();
+  assert.equal(res.status, 503);
+  const body = await res.json();
+  assert.equal(body.error, 'ai_unavailable');
+  assert.equal(body.retryable, true);
+  assert.equal(body.allowanceReleased, true);
+  assert.match(body.message, /didn't count toward your monthly allowance/);
   assert.equal(reservations, 1);
-  // When fixed: failed generations release or do not consume the reservation.
+  assert.deepEqual(releases, [['owner', '2026-11-01']]);
+});
+
+test('KI-18: a delivered answer is never released', async () => {
+  script = [() => status(529), () => ok('Answer')];
+  assert.equal((await (await ask()).json()).answer, 'Answer');
+  assert.equal(releases.length, 0);
 });

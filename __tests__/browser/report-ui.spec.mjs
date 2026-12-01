@@ -242,3 +242,58 @@ test.describe('Coverage limitations (D2)', () => {
     await expect(page.getByText('This scan could not assess your website.')).toHaveCount(0);
   });
 });
+
+// ── D8 / KI-18: Ask failures are shown as failures, retryable, never sent as context ──
+test.describe('Ask failures (D8)', () => {
+  const unavailable = { error: 'ai_unavailable', message: "Ask Cernly is temporarily unavailable. Please try again in a moment. This request didn't count toward your monthly allowance.", retryable: true, allowanceReleased: true, _debug: { reqId: 'r1', stage: 'all_models_failed' } };
+  const fail = (status, body) => route => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  async function openAskFromActionPlan(page) {
+    await page.getByRole('button', { name: /^Action plan/ }).click();
+    await page.getByText('LCP breakdown', { exact: true }).first().click();
+    await page.getByRole('button', { name: 'Why is this happening?' }).first().click();
+  }
+
+  test('503 → an error turn with Retry and the allowance note; not shown as an assistant answer', async ({ page }) => {
+    await openReport(page, { ask: (b, route) => fail(503, unavailable)(route) });
+    await openAskFromActionPlan(page);
+    const alert = page.getByRole('alert').filter({ hasText: 'temporarily unavailable' });
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText("didn't count toward your monthly allowance");
+    await expect(alert.getByRole('button', { name: 'Retry' })).toBeVisible();
+  });
+
+  test('Retry resends the question once; failed turns are not sent as context; success replaces the error', async ({ page }) => {
+    let n = 0;
+    const { calls } = await openReport(page, { ask: (b, route) => (++n === 1 ? fail(503, unavailable)(route) : ok(route, { answer: 'Here is why.' })) });
+    await openAskFromActionPlan(page);
+    await page.getByRole('alert').getByRole('button', { name: 'Retry' }).click();
+    await expect(page.getByText('Here is why.')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    const retry = calls.ask.at(-1);
+    expect(retry.question).toBe(calls.ask[0].question);
+    expect(JSON.stringify(retry.messages)).not.toContain('temporarily unavailable');
+    expect(retry.messages.filter(m => m.content === retry.question)).toHaveLength(1);
+  });
+
+  test('a new question after a failure does not carry the failed turn as context', async ({ page }) => {
+    let n = 0;
+    const { calls } = await openReport(page, { ask: (b, route) => (++n === 1 ? fail(503, unavailable)(route) : ok(route, { answer: 'OK.' })) });
+    await openAskFromActionPlan(page);
+    await expect(page.getByRole('alert')).toBeVisible();
+    await page.getByPlaceholder('Ask anything about this report…').fill('A different question');
+    await page.keyboard.press('Enter');
+    await expect(page.getByText('OK.')).toBeVisible();
+    const second = calls.ask.at(-1);
+    expect(second.question).toBe('A different question');
+    expect(JSON.stringify(second.messages)).not.toContain('temporarily unavailable');
+    expect(second.messages.some(m => m.content === calls.ask[0].question)).toBe(false);
+  });
+
+  test('429 allowance reached → error without Retry', async ({ page }) => {
+    await openReport(page, { ask: (b, route) => fail(429, { error: 'ask_limit_reached', message: "You've reached the 100 Ask Cernly requests allowed this month.", used: 100, limit: 100 })(route) });
+    await openAskFromActionPlan(page);
+    const alert = page.getByRole('alert').filter({ hasText: 'requests allowed this month' });
+    await expect(alert).toBeVisible();
+    await expect(alert.getByRole('button', { name: 'Retry' })).toHaveCount(0);
+  });
+});

@@ -6,7 +6,7 @@ const item={url:'https://cdn.test/app.js?v=1',requestId:'child',parentRequestId:
 mock.module('@clerk/nextjs/server',{namedExports:{auth:async()=>({userId:'owner'})}});
 mock.module(new URL('../lib/store.js',import.meta.url).href,{namedExports:{
   getReportBySlug:async()=>structuredClone(report),getReport:async()=>structuredClone(report),
-  getRecommendationsByReport:async()=>recs,reserveAskSlot:async()=>({allowed:true}),
+  getRecommendationsByReport:async()=>recs,releaseAskSlot: async () => true, reserveAskSlot:async()=>({allowed:true}),
 }});
 const {POST}=await import('../app/api/ask/route.js');
 beforeEach(()=>{

@@ -122,8 +122,9 @@ function emulateAskUsage(start = 0) {
   db.onQuery(/INSERT INTO ask_usage/, (sql, [, limit]) => {
     assert.match(sql, /WHERE ask_usage\.ask_count < \$2/, 'ceiling enforced in the UPDATE');
     assert.match(sql, /RETURNING ask_count/);
-    if (state.count === 0) { state.count = 1; return { rows: [{ ask_count: 1 }] }; }
-    if (state.count < limit) { state.count += 1; return { rows: [{ ask_count: state.count }] }; }
+    assert.match(sql, /RETURNING ask_count, month::text AS month/, 'returns the charged month');
+    if (state.count === 0) { state.count = 1; return { rows: [{ ask_count: 1, month: '2026-11-01' }] }; }
+    if (state.count < limit) { state.count += 1; return { rows: [{ ask_count: state.count, month: '2026-11-01' }] }; }
     return { rows: [] };
   });
   return state;
@@ -132,7 +133,7 @@ function emulateAskUsage(start = 0) {
 test('reserveAskSlot: executes the ceiling statement with the user and ASK_LIMIT as parameters', async () => {
   emulateAskUsage();
   const r = await store.reserveAskSlot('user_a');
-  assert.deepEqual(r, { allowed: true, count: 1, limit: 100 });
+  assert.deepEqual(r, { allowed: true, count: 1, limit: 100, month: '2026-11-01' });
   const { params } = db.calls.find(c => /INSERT INTO ask_usage/.test(c.sql));
   assert.deepEqual(params, ['user_a', 100]);
 });
@@ -148,6 +149,23 @@ test('reserveAskSlot: 120 concurrent requests → exactly 100 allowed (emulated 
   assert.equal(results.filter(r => r.allowed).length, 100);
   assert.equal(results.filter(r => !r.allowed).length, 20);
   assert.equal(state.count, 100, 'counter never exceeds the limit');
+});
+
+// ── Allowance release (KI-18 / D6) — statement shape; real-DB behaviour in ask-allowance-db
+test('releaseAskSlot: one statement, scoped to the user AND the charged month, never below zero', async () => {
+  db.onQuery(/UPDATE ask_usage/, () => ({ rows: [{ ask_count: 4 }], rowCount: 1 }));
+  assert.equal(await store.releaseAskSlot('user_a', '2026-11-01'), true);
+  const { sql, params } = db.calls.find(c => /UPDATE ask_usage/.test(c.sql));
+  assert.match(sql, /SET ask_count = ask_count - 1/);
+  assert.match(sql, /WHERE user_id = \$1 AND month = \$2::date AND ask_count > 0/);
+  assert.deepEqual(params, ['user_a', '2026-11-01']);
+});
+
+test('releaseAskSlot: invalid month or user → false without a query', async () => {
+  for (const [u, m] of [['user_a', undefined], ['user_a', 'November'], ['user_a', "2026-11-01'; drop"], ['', '2026-11-01']]) {
+    assert.equal(await store.releaseAskSlot(u, m), false);
+  }
+  assert.equal(db.calls.length, 0);
 });
 
 // ── Cost instrumentation in every AI caller ──────────────────────────────────
