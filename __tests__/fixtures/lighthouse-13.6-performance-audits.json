@@ -1,0 +1,325 @@
+{
+ "_provenance": "Extracted from lighthouse@13.6.0 core/config/default-config.js (categories.performance.auditRefs) on 2026-11-29. PSI runs only this category for Cernly (no category param). Regenerate when the PSI Lighthouse version changes; scripts/finding-coverage.mjs and __tests__/architecture-invariants.test.mjs read it.",
+ "lighthouseVersion": "13.6.0",
+ "category": "performance",
+ "audits": [
+  {
+   "id": "first-contentful-paint",
+   "weight": 10,
+   "group": "metrics",
+   "kind": "metric"
+  },
+  {
+   "id": "largest-contentful-paint",
+   "weight": 25,
+   "group": "metrics",
+   "kind": "metric"
+  },
+  {
+   "id": "total-blocking-time",
+   "weight": 30,
+   "group": "metrics",
+   "kind": "metric"
+  },
+  {
+   "id": "cumulative-layout-shift",
+   "weight": 25,
+   "group": "metrics",
+   "kind": "metric"
+  },
+  {
+   "id": "speed-index",
+   "weight": 10,
+   "group": "metrics",
+   "kind": "metric"
+  },
+  {
+   "id": "interaction-to-next-paint",
+   "weight": 0,
+   "group": "metrics",
+   "kind": "metric"
+  },
+  {
+   "id": "cache-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "cls-culprits-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "document-latency-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "dom-size-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "duplicated-javascript-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "font-display-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "forced-reflow-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "image-delivery-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "inp-breakdown-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "lcp-breakdown-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "lcp-discovery-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "legacy-javascript-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "modern-http-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "network-dependency-tree-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "render-blocking-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "third-parties-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "viewport-insight",
+   "weight": 0,
+   "group": "insights",
+   "kind": "insight"
+  },
+  {
+   "id": "interactive",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "max-potential-fid",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "unminified-css",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "unminified-javascript",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "unused-css-rules",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "unused-javascript",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "total-byte-weight",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "user-timings",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "bootup-time",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "mainthread-work-breakdown",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "long-tasks",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "non-composited-animations",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "unsized-images",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "bf-cache",
+   "weight": 0,
+   "group": "diagnostics",
+   "kind": "diagnostic"
+  },
+  {
+   "id": "network-requests",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "network-rtt",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "network-server-latency",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "main-thread-tasks",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "diagnostics",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "metrics",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "screenshot-thumbnails",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "final-screenshot",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "script-treemap-data",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "resource-summary",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "redirects",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "server-response-time",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  },
+  {
+   "id": "layout-shifts",
+   "weight": 0,
+   "group": "hidden",
+   "kind": "hidden"
+  }
+ ],
+ "nonScoringAudits": [
+  "interaction-to-next-paint",
+  "inp-breakdown-insight",
+  "dom-size-insight",
+  "third-parties-insight",
+  "user-timings",
+  "long-tasks",
+  "network-requests",
+  "network-server-latency",
+  "main-thread-tasks",
+  "diagnostics",
+  "metrics",
+  "screenshot-thumbnails",
+  "final-screenshot",
+  "script-treemap-data",
+  "resource-summary"
+ ],
+ "_nonScoringProvenance": "Audits that never produce a numeric score below 0.9 in a navigation run (informative scoreDisplayMode, not-applicable to navigation, or insight states limited to informative/pass in @paulirish/trace_engine 0.0.67). Verified 2026-11-29 from audit sources; see docs/investigations/2026-11-29."
+}

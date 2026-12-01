@@ -1,0 +1,189 @@
+# Guided Fix
+
+This describes guidance generation, context construction, persistence, caching, retry,
+rescan and fallback behavior. Read it before changing `app/report/[slug]/GuidedFix.js`,
+the Guided Fix entry points in `ReportClient.js`, `app/api/guide-plan/route.js`,
+`lib/guidance.js` or `lib/static-guidance.js`.
+
+Verified against `main` at `7d293ce` (2026-11-29). Where current behavior differs from the
+intended contract, it's marked **Discrepancy**, with a link to known-issues.
+
+## 1. Entry points
+
+| Where | Condition | What is passed |
+|---|---|---|
+| Findings tab row ("Help me fix this") | finding is critical/warning **and** a recommendation matched via `recMap` (rec fingerprint or any `finding_fingerprints` entry) | `rec`, raw finding (no `_isRecLevelContext`) |
+| Action Plan card: "Guide me through this fix" and the "How do I fix…" chip | `rec` is non-null | `rec`, the task |
+| Action Plan task | from `buildPriorityTasks`; rec-backed tasks carry `_isRecLevelContext: true` | `task._rec`, the task |
+| Resume banner | an in-progress work item exists | the stored rec |
+
+The Ask Cernly chips ("Why is this happening?", "Explain this in simpler terms", …) exist only
+on Action Plan cards, not on Findings rows. A chip on a rec-backed card sends rec-level
+context (`recFingerprint`, no `findingFingerprintId`; ADR-008); browser test
+`guided-fix.spec.mjs`. Without a rec there's no Guided Fix entry; the chip goes to Ask instead. **Every critical
+or warning finding without a group gets a per-finding rec**
+(findings-and-recommendations §3), so all of them get an entry, diagnostic findings
+included.
+
+## 2. Steps
+
+`STEPS` are Understand → Prepare (choose role) → Fix → Verify.
+
+- **Progress — intended:** stored in `work_items.guide_progress` (`step`, `role`,
+  `completedSteps`) via `PATCH /api/work-items`, and restored on mount.
+- **Progress — actual (KI-26, P1):** never stored and never restored, since Release 1.
+  - `GuidedFix.js` sends `{ id, guide_progress }`. `/api/work-items` PATCH requires
+    `recFingerprint`, `pageUrl` and `guideProgress`, so it returns 400 and writes nothing.
+  - GET returns each item as `guideProgress`; `GuidedFix.js` reads `workItem.guide_progress`,
+    so even stored progress would be ignored and the drawer opens at Understand.
+  - Pinned by `work-items-progress-contract.test.mjs` (the real route and store) and
+    `guided-fix.spec.mjs` (the body the browser sends; reopen starts at Understand).
+    The fix needs approval: it changes a persisted contract.
+  - Completed-step IDs that aren't in the current plan are discarded.
+  - Step IDs are `deriveStepId(groupKey, title)`, so they're stable while titles are stable.
+- **`canContinue()`** blocks only Prepare until a role is selected. **Discrepancy (KI-4):**
+  the Fix step allows Continue to Verify even when no instructions were produced.
+
+## 3. Context construction
+
+- **Affected elements.** With a specific finding (no `_isRecLevelContext`), only that
+  finding's `supporting_findings` items are shown, matched on `fingerprintId` or
+  `canonicalFingerprintId`. With rec-level context, all supporting findings are shown. There's
+  no fallback to unrelated findings (ADR-004).
+- **Guide-plan request body:**
+
+  | Field | Value |
+  |---|---|
+  | `recFingerprint` | `rec.fingerprint` |
+  | `reportId` | report slug |
+  | `persona` | `owner` until a role is chosen |
+  | `userPlatform` | sent only when scan detection is null |
+  | `focusIssue` | `{ message, description, detail, fingerprintId? }`; `fingerprintId` omitted for rec-level context |
+
+- **Ask from inside Guided Fix.** Sends `recFingerprint`, plus `findingFingerprintId` only
+  for finding-specific context, never equal to the rec fingerprint (ADR-007).
+
+## 4. `/api/guide-plan` contract
+
+`POST`, signed-in only. Valid personas are `owner`, `cms-admin` and `developer`. `cms` is a
+legacy alias normalized to `cms-admin`; anything else becomes `owner`.
+
+Steps, in order:
+
+1. **Validate** the body. 400 on a missing `recFingerprint` or `reportId`.
+2. **Authorize** with `authorizeReport({ slug }, userId)`: owner or public sharing. Nothing
+   below runs before access is granted.
+3. **Ensure columns**, then load recommendations by integer `report.id` (ADR-003). 404 when
+   the fingerprint isn't among them.
+4. **Sanitize `focusIssue`.** Strings only, length-capped.
+5. **Check the cache** (§6). On a hit: `{ plan, cached: true, persona }`.
+6. **Generate** with `generateGuidancePlan(rec, domain, persona, platform, focusIssue, siteUrl)`.
+7. **Respond:**
+   - a plan → persisted, `{ plan, cached: false, persona }`
+   - bare fallback → **HTTP 200** `{ plan: null, fallback: true, actions, supporting_findings, evidence, what_we_found, reason, persona }`. Not cached.
+
+Plan shape: `{ planFingerprint, generatedAt, evidenceSummary, steps[{ id, title, owner{action,delegation,why}, developer{action,tooling,notes}, … }], isStatic, planSource: 'ai'|'static', persona }`.
+
+## 5. Generation layers (`lib/guidance.js`)
+
+1. **AI.** Model `claude-haiku-5-5`, `max_tokens` 4096, 18 s timeout.
+   - **Prompt.** Persona description and emphasis, observed-platform context, focus
+     finding, and `formatEvidenceBlock(rec.evidence)`. Captured items come from the
+     matching `supporting_findings`, along with `what_we_found`, `why_it_matters` and
+     `actions`.
+   - **Guards, in order:**
+     1. HTTP error
+     2. no text block (thinking-only)
+     3. `stop_reason: max_tokens` (ADR-006)
+     4. JSON parse
+     5. `validatePlan`: structure, and no byte figures unless the evidence has bytes
+   - **Verification steps.** Detected after generation. One bounded correction call is
+     made for standalone verification steps.
+2. **Static.** `buildStaticPlan(rec, persona, focusFingerprintId)`.
+   - Lookup order: focus-specific `STATIC_PLANS[focusFp]`, then `STATIC_PLANS[group_key]`.
+   - For per-finding or self-referencing recs, retry via the `FINDING_TO_GROUP` parent
+     group (ADR-005).
+   - Static plans may branch on evidence, e.g. the server-performance TTFB branches
+     (ADR-011).
+3. **Bare fallback.** `{ fallback: true, reason, actions: rec.actions || [] }`. Happens only
+   when AI fails **and** no static plan exists, which means only for per-finding recs with
+   no parent group.
+
+**Discrepancies:**
+
+- **KI-3.** The code comments say the bare fallback is "extremely rare". For every
+  Lighthouse per-finding rec it's the outcome of *any* AI failure, because those recs have
+  no actions or template.
+- **KI-5.** When AI succeeds for an evidence-less per-finding rec, the prompt says
+  "No measured evidence available". The plan is generic but labelled "AI-personalised
+  guidance".
+
+## 6. Persistence and caching
+
+- **Storage.** `recommendations.guidance_plan` (JSONB, added by `ensureGuidanceColumns`), in
+  the row matching `(fingerprint, user_id, report_id)`.
+- **Value.** A map keyed by `persona`, or by `persona::focusFingerprintId` for a
+  finding-specific plan.
+- **Validity.** An entry is valid while its `planFingerprint` equals
+  `derivePlanFingerprint(rec)`. That's a hash of the prompt-version tag
+  (`phase2-evidence-platform-v1`), the rec fingerprint, the evidence and the action titles.
+  - On write, sibling entries with a stale fingerprint are dropped.
+  - Bumping the version tag invalidates every cached plan.
+- **Isolation.** Plans are per user and per report. A rescan creates new recommendation rows,
+  so plans are regenerated.
+- **What's never cached:** bare fallbacks, truncated responses and failed validations.
+- **Discrepancy (KI-16).** When AI fails for a group rec, the **static substitute is cached**
+  under the current `planFingerprint`. Later requests return it from cache even after AI
+  recovers. Characterized in `guidance-truncation-regression.mjs`.
+
+> CLAUDE.md previously described the cache key as `(recFingerprint, userId, persona,
+> planFingerprint)`. The above is the actual structure.
+
+## 7. Client states (`GuidedFix.js`)
+
+`planStatus` is one of `idle | loading | ready | fallback | error`. The plan is fetched on
+mount for `owner`, and again when the persona changes.
+
+| Server outcome | Client state | Rendered |
+|---|---|---|
+| `{ plan }` with `planSource: 'ai'` | ready | steps + "AI-personalised guidance" |
+| `{ plan }` with `planSource: 'static'` | ready | steps + "Evidence-based guidance • AI personalisation unavailable" |
+| `{ fallback: true }` | fallback | amber "Detailed guidance is not yet available…" + Retry; `actions`, or "The scan did not capture specific actions…" + Ask |
+| HTTP error (4xx/5xx) | fallback | same as above, using `rec.actions` |
+| unrecognized body / network error | error | same as above |
+
+**Discrepancies:**
+
+- **KI-4.** Four different causes share one message, and Continue stays enabled.
+- **KI-6.** Fallback actions render `action.description`, but actions store `detail`.
+
+All rows above, and the reported LCP-breakdown Fix-step screen, are reproduced in the browser
+by `__tests__/browser/guided-fix.spec.mjs` (`npm run test:browser`).
+
+**Retry** clears the per-persona fetch guard and requests again. Because bare fallbacks
+aren't cached, a deterministic cause such as a missing template gives the same result
+every time.
+
+## 8. Verify
+
+- **Rescan.** Verify calls `onRescan(fp)`. `ReportClient` runs a new scan and compares it
+  through `lib/comparison.js` and `lib/verification.js`.
+- **Resolved.** Only when the finding's check is `passed` in a completed source analyzer.
+  Missing, failed, manual or informative checks give `unable_to_verify` (ADR-002).
+- **KI-7.** Insights that turn `informative` when good, such as `lcp-breakdown-insight`,
+  can never verify as resolved.
+
+## 9. Contracts to keep
+
+1. **No unrelated evidence.** When a selected finding has no items, say so; never
+   substitute sibling findings.
+2. **Rec and finding scope** come from `_isRecLevelContext`, never from a null
+   `fingerprintId`.
+3. **No invented measurements** in AI plans (`validatePlan`); static plans branch on
+   measured values only.
+4. **Never cache** failed, truncated or invalid generations.
+5. **Authorize before** any recommendation read, cache read or AI call.
+6. **Planned (investigations/2026-11-29), not implemented:**
+   - an explicit `guidanceStatus` (`ai | static | unavailable` + reason class)
+   - no Guided Fix entry for diagnostic or metric findings
+   - Continue blocked at Fix when nothing is available

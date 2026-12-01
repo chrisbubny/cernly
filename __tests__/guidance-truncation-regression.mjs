@@ -1,332 +1,146 @@
 /**
- * Regression test: guidance plan truncation guard.
+ * Regression test: guidance plan truncation guard (ADR-006).
  *
- * ROOT CAUSE (production 2026-10-30):
- *   GUIDANCE_MAX_TOKENS was 2500. claude-haiku-5-5 generated guidance plans
- *   exceeding that budget, producing stop_reason: "max_tokens". The code did not
- *   check stop_reason after a successful HTTP 200 response — it proceeded directly
- *   to JSON.parse on the truncated text, which failed with:
+ * ROOT CAUSE (production 2026-10-30): GUIDANCE_MAX_TOKENS was 2500; plans hit
+ * stop_reason "max_tokens" and the truncated text reached JSON.parse, producing
+ * "json_parse:Unterminated string…" fallbacks. FIX: 4096 tokens, and a
+ * stop_reason guard between text extraction and JSON.parse.
  *
- *     [guidance] JSON parse error: Unterminated string in JSON at position 5502
- *     [guidance] using static fallback | reason: json_parse:Unterminated string...
+ * Converted 2026-11-29 (Phase 0). The previous version re-implemented the
+ * decision logic as processApiResponse(); it now drives production code:
+ *   - lib/guidance.js generateGuidancePlan()      (Anthropic transport mocked)
+ *   - app/api/guide-plan/route.js POST handler      (Clerk, access, store mocked)
+ * Reasons are read from the bare-fallback body (per-finding rec, no static
+ * template) and from the "[guidance] using static fallback | reason:" log line
+ * (group rec), which is the documented diagnostic contract.
  *
- *   All three personas (owner, cms-admin, developer) failed at similar byte
- *   positions, confirming token budget exhaustion as the common cause.
+ * Intended behavior preserved:
+ *   A. truncated response → reason `truncated:max_tokens:output=N`, never parsed
+ *   B. complete response → AI plan
+ *   C. empty content → `empty_response:`
+ *   D. thinking + text → text block parsed
+ *   E. max_tokens with no text → `empty_response:` (empty guard fires first)
+ *   F. guard order: truncation is reported as truncation, not json_parse
+ *   G. a truncated fragment is never cached as an AI plan
  *
- * FIX:
- *   1. GUIDANCE_MAX_TOKENS increased from 2500 to 4096.
- *   2. A stop_reason === 'max_tokens' guard was added between rawText extraction
- *      and JSON.parse. When triggered, it calls fallbackToStatic() instead of
- *      attempting to parse or cache a truncated fragment.
- *
- * WHAT THESE TESTS VERIFY:
- *   - A genuinely truncated response payload (stop_reason: 'max_tokens') is
- *     rejected before JSON.parse is attempted.
- *   - A complete, valid response (stop_reason: 'end_turn') proceeds to JSON.parse.
- *   - An empty-text response is still handled by the existing empty_response guard.
- *   - The fallback reason string includes 'truncated:max_tokens' so logs are
- *     distinguishable from json_parse errors.
- *   - Truncated plans are never cached (confirmed by verifying fallback is returned,
- *     not a parsed plan object).
- *
- * These tests extract the decision logic verbatim from generateGuidancePlan so
- * that any future regression (removing the guard or moving it after JSON.parse)
- * would cause a test failure.
+ * Newly exposed (KI-16, characterization): when AI fails for a GROUP rec, the
+ * static substitute IS cached under the current planFingerprint, so later
+ * requests return the static plan from cache even after AI recovers.
  */
-
+import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-// ---------------------------------------------------------------------------
-// Logic extracted from lib/guidance.js — generateGuidancePlan success path
-// ---------------------------------------------------------------------------
-//
-// This mirrors the exact sequence in the fixed implementation:
-//   1. rawText = find text block in content[]
-//   2. if (!rawText) → fallback with 'empty_response'
-//   3. if (data.stop_reason === 'max_tokens') → fallback with 'truncated:max_tokens:...'
-//   4. try { JSON.parse(cleaned) } catch → fallback with 'json_parse:...'
-//   5. success → return parsed
-//
-// If the guard in step 3 were removed or moved after step 4, scenario A would
-// reach JSON.parse on truncated text, JSON.parse would throw, and the result
-// would be { outcome: 'fallback', reason: 'json_parse:...' } instead of
-// { outcome: 'fallback', reason: 'truncated:max_tokens:...' }. The test
-// asserts the specific reason prefix, so it would fail.
+let nextResponse, saved, warnings;
+mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => ({ userId: 'u1' }) } });
+mock.module(new URL('../lib/report-access.js', import.meta.url).href, { namedExports: {
+  authorizeReport: async () => ({ report: { id: 9, slug: 's', url: 'https://site.test/', userId: 'u1', seoData: null } }),
+} });
+let recs = [];
+mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
+  ensureGuidanceColumns: async () => {}, getGuidancePlan: async () => null,
+  setGuidancePlan: async (fp, uid, rid, map) => { saved.push({ fp, map }); },
+  getRecommendationsByReport: async () => structuredClone(recs),
+} });
 
-function processApiResponse(data) {
-  // Step 1: extract text content (identical to the 5-series thinking-block logic)
-  const rawText = (data.content || []).find(b => b.type === 'text')?.text?.trim();
+const { generateGuidancePlan } = await import('../lib/guidance.js');
+const { buildBaseRecommendations } = await import('../lib/recommendations.js');
+const { assignIssueFingerprintIds } = await import('../lib/scoring.js');
+const route = await import('../app/api/guide-plan/route.js');
 
-  // Step 2: empty-response guard (pre-existing)
-  if (!rawText) {
-    const detail = `stop_reason=${data.stop_reason} content_len=${data.content?.length}`;
-    return { outcome: 'fallback', reason: `empty_response:${detail}`, parsed: null };
-  }
+const FULL_PLAN = { evidenceSummary: 'The dependency tree has 23 render-time requests.', steps: [
+  { title: 'Audit third-party dependencies', owner: { action: 'List active third-party scripts.' }, developer: { action: 'Inventory script tags.' } },
+  { title: 'Defer non-critical scripts', owner: { action: 'Ask your developer to defer scripts.' }, developer: { action: 'Add defer to analytics and chat tags.' } },
+] };
+const FULL_JSON = JSON.stringify(FULL_PLAN);
+const reply = (text, stop = 'end_turn', out = 1200, extra = []) =>
+  new Response(JSON.stringify({ stop_reason: stop, content: [...extra, ...(text == null ? [] : [{ type: 'text', text }])], usage: { output_tokens: out } }), { status: 200 });
 
-  // Step 3: truncation guard (new — this is what these tests exercise)
-  if (data.stop_reason === 'max_tokens') {
-    const outTok = data.usage?.output_tokens ?? 'unknown';
-    return { outcome: 'fallback', reason: `truncated:max_tokens:output=${outTok}`, parsed: null };
-  }
+const issues = assignIssueFingerprintIds([
+  { source: 'lighthouse', auditId: 'network-dependency-tree-insight', area: 'Performance', severity: 'warning', message: 'Network dependency tree', items: [{ url: 'https://cdn.test/a.js' }] },
+  { source: 'lighthouse', auditId: 'lcp-breakdown-insight', area: 'Performance', severity: 'critical', message: 'LCP breakdown', description: 'Each subpart…' },
+]);
+const all = buildBaseRecommendations(issues, {});
+const groupRec   = all.find(r => r.rec_type === 'group' && r.finding_fingerprints.includes('lh:network-dependency-tree-insight'));
+const findingRec = all.find(r => r.fingerprint === 'lh:lcp-breakdown-insight');
 
-  // Step 4: JSON parse
-  let parsed;
-  try {
-    const cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-    parsed = JSON.parse(cleaned);
-  } catch (e) {
-    return { outcome: 'fallback', reason: `json_parse:${e.message}`, parsed: null };
-  }
+beforeEach(() => {
+  process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
+  saved = []; warnings = [];
+  mock.method(console, 'warn', (...a) => warnings.push(a.join(' ')));
+  mock.method(console, 'error', () => {}); mock.method(console, 'info', () => {}); mock.method(console, 'log', () => {});
+  global.fetch = async () => nextResponse();
+});
+const gen = rec => generateGuidancePlan(rec, 'site.test', 'owner', null, null, 'https://site.test/');
+const staticReason = () => (warnings.find(w => w.includes('using static fallback')) || '').match(/reason: (\S+)/)?.[1] || null;
 
-  // Step 5: success
-  return { outcome: 'success', reason: null, parsed };
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-// Build a mock Anthropic response with a mid-JSON truncation at `cutAt` chars.
-// Mirrors what production was receiving: a stop_reason of 'max_tokens' and
-// a text block containing valid-but-incomplete JSON.
-function mockTruncatedResponse(fullJson, cutAt, outputTokens = 2500) {
-  const truncated = fullJson.slice(0, cutAt);
-  return {
-    stop_reason: 'max_tokens',
-    usage: { input_tokens: 800, output_tokens: outputTokens },
-    model: 'claude-haiku-5-5',
-    content: [{ type: 'text', text: truncated }],
-  };
-}
-
-// Build a mock Anthropic response with a complete JSON payload.
-function mockCompleteResponse(obj, outputTokens = 1200) {
-  return {
-    stop_reason: 'end_turn',
-    usage: { input_tokens: 800, output_tokens: outputTokens },
-    model: 'claude-haiku-5-5',
-    content: [{ type: 'text', text: JSON.stringify(obj) }],
-  };
-}
-
-// A minimal but structurally representative guidance plan JSON — the kind
-// generateGuidancePlan would receive for lh:network-dependency-tree-insight.
-const FULL_PLAN_JSON = JSON.stringify({
-  evidenceSummary: 'Your site loads 23 third-party requests at render time, adding ~1.2 s to page load.',
-  steps: [
-    {
-      title: 'Audit your third-party dependencies',
-      who: 'owner',
-      actions: [
-        'Open your analytics platform and identify which third-party scripts are active.',
-        'Check if each service is still in use or can be removed.',
-      ],
-      confidence: 'high',
-      effort: 'low',
-      verification: 'Run a new scan and confirm the network dependency count has decreased.',
-    },
-    {
-      title: 'Defer non-critical scripts',
-      who: 'developer',
-      actions: [
-        'Add defer or async attributes to analytics and chat widget script tags.',
-        'Move non-essential third-party tags to load after the DOMContentLoaded event.',
-      ],
-      confidence: 'high',
-      effort: 'medium',
-      verification: 'Lighthouse TBT score should improve by at least 200 ms.',
-    },
-    {
-      title: 'Consolidate tag management',
-      who: 'cms-admin',
-      actions: [
-        'Review your tag manager container for duplicate or redundant tags.',
-        'Remove inactive tracking pixels and old A/B testing scripts.',
-      ],
-      confidence: 'medium',
-      effort: 'low',
-      verification: 'Confirm the tag manager container fires fewer tags on the next scan.',
-    },
-  ],
+test('setup: fixture recs match production grouping', () => {
+  assert.ok(groupRec, 'network-dependency-tree-insight is grouped');
+  assert.equal(findingRec?.rec_type, 'finding');
 });
 
-// ---------------------------------------------------------------------------
-// Scenario A: genuinely truncated response (stop_reason: 'max_tokens')
-// ---------------------------------------------------------------------------
-// This is the exact production failure mode: text is present but JSON is cut off
-// mid-string. Without the guard, processApiResponse would reach JSON.parse and
-// fail there. With the guard, it returns 'truncated:max_tokens:...' immediately.
-{
-  // Cut the JSON in the middle of a string value — mirrors production positions
-  // 5420–5685. Using character position 180 keeps the test JSON small while
-  // confirming the truncation point is mid-string.
-  const cutAt = 180;
-  assert.ok(cutAt < FULL_PLAN_JSON.length, 'test setup: cut point is before end of JSON');
+test('A. truncated response → truncated:max_tokens reason, never parsed', async () => {
+  nextResponse = () => reply(FULL_JSON.slice(0, 180), 'max_tokens', 2500);
+  const bare = await gen(findingRec);
+  assert.equal(bare.fallback, true);
+  assert.equal(bare.reason, 'truncated:max_tokens:output=2500');
+  const plan = await gen(groupRec);
+  assert.equal(plan.planSource, 'static', 'group rec falls back to its static template');
+  assert.match(staticReason(), /^truncated:max_tokens:output=2500/);
+});
 
-  const truncated = mockTruncatedResponse(FULL_PLAN_JSON, cutAt, 2500);
-  // Confirm the truncated text is not valid JSON (would throw if parsed)
-  let parseThrew = false;
-  try { JSON.parse(FULL_PLAN_JSON.slice(0, cutAt)); } catch { parseThrew = true; }
-  assert.ok(parseThrew, 'test setup: truncated text is genuinely invalid JSON');
+test('B. complete response → AI plan', async () => {
+  nextResponse = () => reply(FULL_JSON);
+  const plan = await gen(groupRec);
+  assert.equal(plan.planSource, 'ai');
+  assert.equal(plan.steps.length, 2);
+});
 
-  const result = processApiResponse(truncated);
+test('C. empty content → empty_response', async () => {
+  nextResponse = () => reply(null);
+  const bare = await gen(findingRec);
+  assert.match(bare.reason, /^empty_response:/);
+});
 
-  assert.equal(result.outcome, 'fallback', 'truncated response → fallback outcome');
-  assert.ok(result.reason.startsWith('truncated:max_tokens:'),
-    `fallback reason starts with 'truncated:max_tokens:' — got: ${result.reason}`);
-  assert.ok(result.reason.includes('output=2500'),
-    `fallback reason includes output token count — got: ${result.reason}`);
-  assert.equal(result.parsed, null, 'truncated response → parsed is null (never cached)');
+test('D. thinking block before text → text parsed', async () => {
+  nextResponse = () => reply(FULL_JSON, 'end_turn', 1200, [{ type: 'thinking', thinking: '…' }]);
+  const plan = await gen(groupRec);
+  assert.equal(plan.planSource, 'ai');
+  assert.equal(plan.evidenceSummary, FULL_PLAN.evidenceSummary);
+});
 
-  console.log('✓ Scenario A: truncated response (stop_reason: max_tokens) → fallback, no JSON.parse attempted');
-  console.log('  reason:', result.reason);
-}
+test('E. max_tokens with no text → empty_response guard fires first', async () => {
+  nextResponse = () => reply(null, 'max_tokens', 4096, [{ type: 'thinking', thinking: '…' }]);
+  const bare = await gen(findingRec);
+  assert.match(bare.reason, /^empty_response:stop_reason=max_tokens/);
+});
 
-// ---------------------------------------------------------------------------
-// Scenario B: complete response (stop_reason: 'end_turn') → success
-// ---------------------------------------------------------------------------
-// Confirms the guard does not fire on a valid, complete response.
-{
-  const complete = mockCompleteResponse({
-    evidenceSummary: 'Three render-blocking scripts delay first paint by 0.8 s.',
-    steps: [
-      {
-        title: 'Add defer to script tags',
-        who: 'developer',
-        actions: ['Add `defer` to analytics and widget scripts.'],
-        confidence: 'high',
-        effort: 'low',
-        verification: 'Re-scan: render-blocking score should be 0.',
-      },
-    ],
-  });
+test('F. guard order: a truncated fragment is reported as truncation, not json_parse', async () => {
+  nextResponse = () => reply(FULL_JSON.slice(0, 180), 'max_tokens', 2500);
+  const bare = await gen(findingRec);
+  assert.ok(!bare.reason.startsWith('json_parse:'), `got ${bare.reason}`);
+  // Control: the same fragment with end_turn IS a parse failure — the test discriminates.
+  nextResponse = () => reply(FULL_JSON.slice(0, 180), 'end_turn', 2500);
+  assert.match((await gen(findingRec)).reason, /^json_parse:/);
+});
 
-  const result = processApiResponse(complete);
+const callRoute = rec => route.POST(new Request('https://x/api/guide-plan', { method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ recFingerprint: rec.fingerprint, reportId: 's', persona: 'owner' }) }));
 
-  assert.equal(result.outcome, 'success', 'complete response → success outcome');
-  assert.equal(result.reason, null, 'no fallback reason on success');
-  assert.ok(result.parsed !== null, 'parsed plan is not null');
-  assert.ok(Array.isArray(result.parsed.steps), 'parsed plan has steps array');
-  assert.equal(result.parsed.steps.length, 1, 'correct number of steps');
+test('G. a truncated response is never cached as an AI plan', async () => {
+  recs = all;
+  nextResponse = () => reply(FULL_JSON.slice(0, 180), 'max_tokens', 2500);
+  const bareRes = await (await callRoute(findingRec)).json();
+  assert.equal(bareRes.fallback, true);
+  assert.equal(saved.length, 0, 'bare fallback not cached');
+  await callRoute(groupRec);
+  for (const s of saved) for (const p of Object.values(s.map)) assert.notEqual(p.planSource, 'ai', 'no AI plan cached from a truncated response');
+});
 
-  console.log('✓ Scenario B: complete response (stop_reason: end_turn) → success, plan parsed correctly');
-}
-
-// ---------------------------------------------------------------------------
-// Scenario C: empty text content — existing empty_response guard still fires
-// ---------------------------------------------------------------------------
-// Confirms the pre-existing guard for empty rawText is not broken by the new guard.
-{
-  const emptyContent = {
-    stop_reason: 'max_tokens',  // even with max_tokens, if text is empty the prior guard fires
-    usage: { input_tokens: 800, output_tokens: 2500 },
-    model: 'claude-haiku-5-5',
-    content: [],  // no text block at all
-  };
-
-  const result = processApiResponse(emptyContent);
-
-  assert.equal(result.outcome, 'fallback', 'empty content → fallback');
-  assert.ok(result.reason.startsWith('empty_response:'),
-    `empty content → empty_response reason — got: ${result.reason}`);
-  assert.equal(result.parsed, null, 'empty content → parsed is null');
-
-  console.log('✓ Scenario C: empty content array → empty_response fallback (pre-existing guard intact)');
-}
-
-// ---------------------------------------------------------------------------
-// Scenario D: thinking block before text block (5-series model behaviour)
-// ---------------------------------------------------------------------------
-// claude-haiku-5-5 and claude-sonnet-5-5 may emit a thinking block at content[0].
-// The implementation uses .find(b => b.type === 'text') to skip it. Confirm this
-// still works in combination with the truncation guard.
-{
-  const withThinking = {
-    stop_reason: 'end_turn',
-    usage: { input_tokens: 800, output_tokens: 1200 },
-    model: 'claude-haiku-5-5',
-    content: [
-      { type: 'thinking', thinking: 'Let me analyze the evidence...' },
-      { type: 'text', text: JSON.stringify({ evidenceSummary: 'OK', steps: [] }) },
-    ],
-  };
-
-  const result = processApiResponse(withThinking);
-
-  assert.equal(result.outcome, 'success', 'thinking + text → success');
-  assert.equal(result.parsed.evidenceSummary, 'OK', 'text block parsed after skipping thinking block');
-
-  console.log('✓ Scenario D: thinking block before text block → skipped, text block parsed correctly');
-}
-
-// ---------------------------------------------------------------------------
-// Scenario E: stop_reason 'max_tokens' but empty text block
-// ---------------------------------------------------------------------------
-// Edge case: what if the model hit the budget before emitting any text at all?
-// The empty_response guard (step 2) fires before the truncation guard (step 3).
-{
-  const budgetExhaustedNoText = {
-    stop_reason: 'max_tokens',
-    usage: { input_tokens: 800, output_tokens: 1 },
-    model: 'claude-haiku-5-5',
-    content: [{ type: 'text', text: '' }],  // whitespace-only after trim
-  };
-
-  const result = processApiResponse(budgetExhaustedNoText);
-
-  assert.equal(result.outcome, 'fallback', 'max_tokens + empty text → fallback');
-  assert.ok(result.reason.startsWith('empty_response:'),
-    `empty text fires before truncation guard — got: ${result.reason}`);
-
-  console.log('✓ Scenario E: stop_reason max_tokens with empty text → empty_response guard fires first');
-}
-
-// ---------------------------------------------------------------------------
-// Scenario F: guard ordering meta-test
-// ---------------------------------------------------------------------------
-// Demonstrate that moving the truncation guard AFTER JSON.parse would produce
-// a different (less informative) reason string, confirming these tests would
-// catch a regression that reversed the guard order.
-{
-  function processWithGuardAfterParse(data) {
-    const rawText = (data.content || []).find(b => b.type === 'text')?.text?.trim();
-    if (!rawText) {
-      return { outcome: 'fallback', reason: `empty_response:stop_reason=${data.stop_reason}`, parsed: null };
-    }
-    // WRONG ORDER: truncation guard missing before JSON.parse
-    let parsed;
-    try {
-      const cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-      parsed = JSON.parse(cleaned);
-    } catch (e) {
-      return { outcome: 'fallback', reason: `json_parse:${e.message}`, parsed: null };
-    }
-    // Guard only checked after parse (regression scenario)
-    if (data.stop_reason === 'max_tokens') {
-      return { outcome: 'fallback', reason: `truncated:max_tokens:output=${data.usage?.output_tokens}`, parsed: null };
-    }
-    return { outcome: 'success', reason: null, parsed };
-  }
-
-  const truncated = mockTruncatedResponse(FULL_PLAN_JSON, 180, 2500);
-  const wrongResult = processWithGuardAfterParse(truncated);
-
-  // The wrong order hits json_parse, not truncated:max_tokens
-  assert.ok(wrongResult.reason.startsWith('json_parse:'),
-    `wrong order produces json_parse reason — got: ${wrongResult.reason}`);
-
-  // The correct order produces truncated:max_tokens
-  const correctResult = processApiResponse(truncated);
-  assert.ok(correctResult.reason.startsWith('truncated:max_tokens:'),
-    `correct order produces truncated:max_tokens reason — got: ${correctResult.reason}`);
-
-  // Confirm the two are different — i.e., the test distinguishes the two implementations
-  assert.notEqual(wrongResult.reason, correctResult.reason,
-    'wrong and correct guard orders produce different reason strings — test is discriminating');
-
-  console.log('✓ Scenario F: guard-ordering meta-test confirms test distinguishes correct vs broken order');
-  console.log('  broken order reason:', wrongResult.reason.slice(0, 60));
-  console.log('  correct order reason:', correctResult.reason);
-}
-
-console.log('\n✅ All guidance truncation regression tests passed.');
+test('KI-16 (characterization): static substitute after an AI failure IS cached', async () => {
+  recs = all;
+  nextResponse = () => new Response(JSON.stringify({ error: { message: 'Overloaded' } }), { status: 529 });
+  await callRoute(groupRec);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].map.owner.planSource, 'static');
+  // When KI-16 is fixed, flip this: transient AI failures must not pin the static plan.
+});

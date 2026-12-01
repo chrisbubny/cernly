@@ -84,10 +84,20 @@ for (const [name, handler, body] of routes) {
     assert.equal(calls.lookup, 1);
     assert.equal(calls.askAI || calls.guidanceAI || calls.visionAI, 1);
   });
-  test(`${name}: signed-in public-report viewer is allowed`, async () => {
-    viewer = 'other'; report.isPublic = true;
-    assert.equal((await handler(request(body))).status, 200);
-  });
+  if (name === 'Vision') {
+    // D1 (owner decision 2026-11-29, ADR-013 revised): Vision generation is owner-only.
+    // Public report viewing does not grant additional AI-powered analysis.
+    test(`${name}: signed-in public-report viewer is denied before AI or writes (owner-only)`, async () => {
+      viewer = 'other'; report.isPublic = true;
+      assert.equal((await handler(request(body))).status, 403);
+      assertNoEffects();
+    });
+  } else {
+    test(`${name}: signed-in public-report viewer is allowed`, async () => {
+      viewer = 'other'; report.isPublic = true;
+      assert.equal((await handler(request(body))).status, 200);
+    });
+  }
   test(`${name}: auth provider errors fail closed`, async () => {
     authError = true;
     assert.equal((await handler(request(body))).status, 401); assertNoEffects();

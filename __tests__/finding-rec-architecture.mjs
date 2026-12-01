@@ -341,17 +341,23 @@ await test('fallback response includes what_we_found from rec', async () => {
 
 console.log('\n9. ReportClient.js — canonical ID fallback lookup');
 
+// Converted 2026-11-29 (Phase 0): the lookup was extracted from ReportClient.js
+// into lib/rec-map.js; these assert production behavior instead of source text.
 await test('FixCard lookup falls back to canonicalFingerprintId for finding recs', async () => {
+  const { buildRecMap, resolveIssueRec } = await import('../lib/rec-map.js');
+  const rec = { fingerprint: 'lh:legacy-javascript-insight', rec_type: 'finding', finding_fingerprints: ['lh:legacy-javascript-insight'] };
+  const map = buildRecMap([rec]);
+  assert.equal(resolveIssueRec(map, { fingerprintId: 'lh:legacy-javascript-insight:2', canonicalFingerprintId: 'lh:legacy-javascript-insight' }), rec);
+  // Structural guard: both ReportClient lookup sites use the shared resolver.
   const code = await src('app/report/[slug]/ReportClient.js');
-  const matches = (code.match(/recMap\[fp\] \|\| recMap\[cid\]/g) || []).length;
-  assert.ok(matches >= 2,
-    `at least 2 canonical fallback lookups in ReportClient.js (found: ${matches})`);
+  assert.ok((code.match(/resolveIssueRec\(recMap, issue/g) || []).length >= 2,
+    'FindingRow and FixCard lookups both use lib/rec-map.js resolveIssueRec');
 });
 
-await test('cid is derived from canonicalFingerprintId in ReportClient.js', async () => {
-  const code = await src('app/report/[slug]/ReportClient.js');
-  assert.ok(code.includes('issue.canonicalFingerprintId || fp'),
-    'cid falls back to fp when canonicalFingerprintId absent');
+await test('cid falls back to fingerprintId when canonicalFingerprintId is absent', async () => {
+  const { buildRecMap, resolveIssueRec } = await import('../lib/rec-map.js');
+  const rec = { fingerprint: 'g', finding_fingerprints: ['lh:x'] };
+  assert.equal(resolveIssueRec(buildRecMap([rec]), { fingerprintId: 'lh:x' }), rec);
 });
 
 // ─── Summary ──────────────────────────────────────────────────────────────────

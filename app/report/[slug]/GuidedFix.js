@@ -17,6 +17,8 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import AffectedElements from './AffectedElements';
 import AskMarkdown from './AskMarkdown';
 import { KNOWN_PLATFORMS } from '@/lib/platform';
+import { guidedFixAskFindingScope } from '@/lib/ask-context';
+import { guidedFixSelectedFindingFp, guidePlanFocusIssue } from '@/lib/guided-fix-context';
 
 // ---------------------------------------------------------------------------
 // Design tokens — light theme
@@ -739,17 +741,7 @@ export default function GuidedFix({
         // Pass the specific issue so guidance is grounded in the selected finding.
         // For rec-level context (_isRecLevelContext), omit fingerprintId so the plan
         // is scoped to the full recommendation, not just the representative finding.
-        ...(issue ? {
-          focusIssue: {
-            message:       issue.message       || undefined,
-            description:   issue.description   || undefined,
-            detail:        issue.detail        || undefined,
-            // Only send fingerprintId for finding-specific entries (Findings tab).
-            ...(!issue._isRecLevelContext && issue.fingerprintId
-              ? { fingerprintId: issue.fingerprintId }
-              : {}),
-          },
-        } : {}),
+        ...(issue ? { focusIssue: guidePlanFocusIssue(issue) } : {}),
       }),
     })
       .then(r => {
@@ -833,16 +825,7 @@ export default function GuidedFix({
         reportId,
         persona,
         ...(!detectedPlatform && localUserPlatform ? { userPlatform: localUserPlatform } : {}),
-        ...(issue ? {
-          focusIssue: {
-            message:       issue.message       || undefined,
-            description:   issue.description   || undefined,
-            detail:        issue.detail        || undefined,
-            ...(!issue._isRecLevelContext && issue.fingerprintId
-              ? { fingerprintId: issue.fingerprintId }
-              : {}),
-          },
-        } : {}),
+        ...(issue ? { focusIssue: guidePlanFocusIssue(issue) } : {}),
       }),
     })
       .then(r => r.ok ? r.json() : { _httpError: r.status })
@@ -909,13 +892,10 @@ export default function GuidedFix({
           question: q,
           reportId,
           recFingerprint: rec?.fingerprint,
-          // Forward findingFingerprintId only for finding-specific context:
-          // - issue._isRecLevelContext: Action Plan rec-backed task → rec context only
-          // - issue.fingerprintId must be a real finding ID (not rec.fingerprint)
-          ...(!issue?._isRecLevelContext
-              && issue?.fingerprintId
-              && issue.fingerprintId !== rec?.fingerprint
-            ? { findingFingerprintId: issue.fingerprintId }
+          // Forward findingFingerprintId only for finding-specific context
+          // (rule in lib/ask-context.js guidedFixAskFindingScope).
+          ...(guidedFixAskFindingScope(issue, rec)
+            ? { findingFingerprintId: guidedFixAskFindingScope(issue, rec) }
             : {}),
           activeStep: chatStep,
           messages: chatMessages.slice(-6),
@@ -1306,9 +1286,7 @@ export default function GuidedFix({
                 // _isRecLevelContext: task originated from the Action Plan rec-level entry.
                 // Show ALL supporting findings in that case — do not scope to a single finding.
                 // Finding-specific entries (Findings tab) continue to filter as before.
-                const selectedFp = issue?._isRecLevelContext
-                  ? null
-                  : (issue?.fingerprintId || issue?.fingerprint || null);
+                const selectedFp = guidedFixSelectedFindingFp(issue);
                 const selectedCanonFp  = issue?.canonicalFingerprintId || selectedFp;
                 const allFindings      = rec?.supporting_findings || [];
 

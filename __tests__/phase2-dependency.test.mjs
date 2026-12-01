@@ -38,9 +38,15 @@ test('Actual Lighthouse output keeps an informative tree after 30 other issues; 
   }}});
   const r=await runLighthouse('https://site.test');const found=r.issues.find(i=>i.auditId==='network-dependency-tree-insight');
   assert.equal(found.items.length,2);
-  const rec=buildBaseRecommendations(assignIssueFingerprintIds(r.issues),{lhData:r}).find(r=>r.fingerprint==='lh:network-dependency-tree-insight');
-  assert.equal(rec.supporting_findings[0].items[1].parentRequestId,'root');
-  assert.equal(rec.supporting_findings[0].totalDetected,2);
+  // D3 (2026-11-29): since 201086f the dependency tree belongs to the request-chain group
+  // recommendation; the evidence assertions are unchanged.
+  const recs=buildBaseRecommendations(assignIssueFingerprintIds(r.issues),{lhData:r});
+  const rec=recs.find(x=>x.finding_fingerprints?.includes('lh:network-dependency-tree-insight'));
+  assert.equal(rec?.fingerprint,'request-chain');assert.equal(rec.rec_type,'group');
+  assert.ok(!recs.some(x=>x.fingerprint==='lh:network-dependency-tree-insight'),'no per-finding rec duplicates the group');
+  const sf=rec.supporting_findings.find(f=>f.canonicalFingerprintId==='lh:network-dependency-tree-insight');
+  assert.equal(sf.items[1].parentRequestId,'root');
+  assert.equal(sf.totalDetected,2);
 });
 test('Informative null-score dependency audit is evidence, not a critical failure',async()=>{
   global.fetch=async()=>Response.json({lighthouseResult:{categories:{performance:{score:.8}},audits:{'critical-request-chains':{score:null,title:'Request chains',details:tree}}}});

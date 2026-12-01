@@ -1,420 +1,238 @@
 /**
  * __tests__/release1-runtime-auth.mjs
  *
- * Authorization logic tests for Release 1.
+ * Release 1 authorization and quota behaviour at the ROUTE level. Every test calls a
+ * PRODUCTION route handler (ADR-018; this file previously re-implemented each
+ * decision as a local function and grepped lib/store.js — KI-25):
  *
- * SCOPE AND LIMITATIONS — read before interpreting results:
+ *   POST /api/analyze            app/api/analyze/route.js
+ *   POST /api/ask                app/api/ask/route.js
+ *   GET  /api/scan-history       app/api/scan-history/route.js
+ *   GET  /api/report             app/api/report/route.js
+ *   GET  /api/report/[slug]/pdf  app/api/report/[slug]/pdf/route.js
  *
- *   These tests do NOT invoke Next.js route handlers, do NOT connect to
- *   PostgreSQL, and do NOT call the Anthropic API.  They verify authorization
- *   decision logic, session-validation logic, and SQL-source properties by:
+ * Mocked (I/O only): Clerk auth, lib/store.js, lib/stripe-session.js, network fetch
+ * (Anthropic and analyzers), lib/proxy-fetch.js, and the PDF JSX render boundary.
+ * lib/report-access.js runs for real.
  *
- *     1. Extracting and re-implementing the key conditional (e.g. "if (!userId)
- *        return 401") as a local function and asserting its behaviour.
- *        → Establishes: the policy is correctly stated in isolation.
- *        → Does NOT establish: the policy is wired into the actual route handler,
- *          or that the handler returns the expected HTTP status in production.
- *
- *     2. Inspecting source files (readFileSync) for required SQL patterns.
- *        → Establishes: the expected pattern appears in the source text.
- *        → Does NOT establish: the SQL executes correctly against a real DB.
- *
- *     3. Running in-memory simulations of counter logic (Section 4 concurrency
- *        test) to verify the quota arithmetic is sound.
- *        → Establishes: the arithmetic is correct for single-threaded JS.
- *        → Does NOT establish: the PostgreSQL ON CONFLICT DO UPDATE WHERE clause
- *          actually prevents over-counting under concurrent DB writes.
- *          That requires a real DB integration test (see Section 4 note).
- *
- *   What still requires verification beyond these tests:
- *     - Real route handler returns correct HTTP status in a running Next.js server
- *     - reserveAskSlot() enforces the ceiling in PostgreSQL under concurrency
- *     - Deployment on DigitalOcean with live Clerk, Stripe, Anthropic API
- *
- * Run: node __tests__/release1-runtime-auth.mjs
+ * Library-level checks (Stripe session validation, SQL isolation, quota ceiling,
+ * cost logging in non-route AI callers) are in __tests__/release1-auth-regression.mjs.
+ * Not established here: a running Next.js server, real PostgreSQL concurrency
+ * (ask-quota-integration.mjs, --with-db), live Clerk/Stripe/Anthropic.
  */
-
+import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+// ── State + mocks ────────────────────────────────────────────────────────────
+let viewer, authThrows, report, subscription, monthly, validSession, reservation, reserveThrows, lockOk, calls, fetches, anthropic;
+const rec = (name, ...a) => calls.push([name, ...a]);
 
-/** Build a minimal synthetic NextRequest-like object */
-function makeRequest({ method = 'POST', body = {}, headers = {} } = {}) {
-  return {
-    method,
-    headers: new Headers(headers),
-    json: async () => body,
-    text: async () => JSON.stringify(body),
-  };
+mock.module('@clerk/nextjs/server', { namedExports: { auth: async () => { if (authThrows) throw new Error('clerk down'); return { userId: viewer }; } } });
+mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
+  FREE_SCAN_LIMIT: 3, PRO_SCAN_LIMIT: 15, ASK_LIMIT: 100,
+  getReport:                  async id => { rec('getReport', id); return report && structuredClone(report); },
+  getReportBySlug:            async s => { rec('getReportBySlug', s); return report && structuredClone(report); },
+  getRecommendationsByReport: async id => { rec('getRecommendationsByReport', id); return []; },
+  reserveAskSlot:             async uid => { rec('reserveAskSlot', uid); if (reserveThrows) throw new Error('db down'); return reservation; },
+  getReportsByDomain:         async (...a) => { rec('getReportsByDomain', ...a); return []; },
+  getReportsByDomainFull:     async (...a) => { rec('getReportsByDomainFull', ...a); return []; },
+  getUserSubscription:        async uid => { rec('getUserSubscription', uid); return subscription; },
+  getMonthlyScansCount:       async uid => { rec('getMonthlyScansCount', uid); return monthly; },
+  tryScanLock:                async uid => { rec('tryScanLock', uid); return lockOk ? { release: async () => {} } : null; },
+  saveReport: async () => { rec('saveReport'); throw new Error('not under test'); },
+  saveRecommendations: async () => rec('saveRecommendations'), ensureRecommendationsTable: async () => {}, ensureAssessmentColumns: async () => {}, updateReportAssessment: async () => {},
+} });
+mock.module(new URL('../lib/stripe-session.js', import.meta.url).href, { namedExports: {
+  isValidPaidStripeSession: async (...a) => { rec('isValidPaidStripeSession', ...a); return validSession; },
+} });
+mock.module(new URL('../lib/proxy-fetch.js', import.meta.url).href, { namedExports: {
+  proxyFetch: async (...a) => { rec('proxyFetch', ...a); throw new Error('analyzer network not under test'); },
+} });
+function ReportPDFStub() { rec('render'); return null; }
+mock.module(new URL('../app/api/report/[slug]/pdf/ReportPDF.js', import.meta.url).href, {
+  defaultExport: ReportPDFStub, namedExports: { resolvePageSize: s => (s === 'a4' ? 'A4' : 'LETTER') },
+});
+mock.module('@react-pdf/renderer', { namedExports: { renderToBuffer: async el => { el.type(el.props); return Buffer.from('%PDF-stub'); } } });
+
+const analyze     = await import('../app/api/analyze/route.js');
+const ask         = await import('../app/api/ask/route.js');
+const scanHistory = await import('../app/api/scan-history/route.js');
+const reportRoute = await import('../app/api/report/route.js');
+const pdfRoute    = await import('../app/api/report/[slug]/pdf/route.js');
+
+let logs;
+beforeEach(() => {
+  viewer = 'owner'; authThrows = false; subscription = null; monthly = 0; validSession = false;
+  reservation = { allowed: true, count: 1, limit: 100 }; reserveThrows = false; lockOk = false;
+  calls = []; fetches = []; logs = [];
+  report = { id: 42, slug: 'abc-123', userId: 'owner', url: 'https://site.test/', isPublic: false, paid: false, scores: {}, issues: [] };
+  anthropic = () => Response.json({ model: 'claude-haiku-5-5', usage: { input_tokens: 700, output_tokens: 90 }, content: [{ type: 'text', text: 'Answer' }] });
+  process.env.ANTHROPIC_API_KEY = 'sk-test-fake';
+  delete process.env.BYPASS_SCAN_LIMIT;
+  globalThis.fetch = async (u, o) => { fetches.push(String(u)); rec('fetch', String(u)); return anthropic(u, o); };
+  for (const m of ['log', 'warn', 'error', 'info']) mock.method(console, m, (...a) => logs.push(a.join(' ')));
+});
+const json = (path, body) => new Request(`https://cernly.test${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const askPost = body => ask.POST(json('/api/ask', { question: 'What should I fix?', reportId: 'abc-123', messages: [], ...body }));
+const get = (route, path, ctx) => route.GET(new Request(`https://cernly.test${path}`), ctx);
+const names = () => calls.map(c => c[0]);
+
+// ── 1. Authentication gates: 401 before any work ─────────────────────────────
+for (const [label, who] of [['anonymous', () => { viewer = null; }], ['empty user id', () => { viewer = ''; }], ['auth provider error', () => { authThrows = true; }]]) {
+  test(`analyze: ${label} → 401 before limits, analyzers or AI`, async () => {
+    who();
+    const res = await analyze.POST(json('/api/analyze', { url: 'https://site.test' }));
+    assert.equal(res.status, 401);
+    assert.deepEqual(calls, [], 'no store, analyzer or network call');
+  });
+  test(`ask: ${label} → 401 before report, quota or AI`, async () => {
+    who();
+    const res = await askPost({});
+    assert.equal(res.status, 401);
+    assert.ok(!names().includes('reserveAskSlot') && !names().includes('fetch') && !names().includes('getReportBySlug'));
+  });
+  test(`scan-history: ${label} → 401 for both slim and full lists`, async () => {
+    who();
+    assert.equal((await get(scanHistory, '/api/scan-history?domain=site.test')).status, 401);
+    assert.equal((await get(scanHistory, '/api/scan-history?full=true&url=https%3A%2F%2Fsite.test%2F')).status, 401);
+    assert.deepEqual(calls, []);
+  });
 }
 
-/** Parse a NextResponse-like object returned by route handlers */
-async function parseResponse(res) {
-  // Next.js Response objects have .json() and .status
-  const status = res.status ?? 200;
-  let body = {};
-  try {
-    body = await res.json();
-  } catch {}
-  return { status, body };
-}
+test('scan-history: the authenticated caller id is what reaches the store', async () => {
+  viewer = 'user_a';
+  assert.equal((await get(scanHistory, '/api/scan-history?domain=site.test')).status, 200);
+  assert.deepEqual(calls.find(c => c[0] === 'getReportsByDomain'), ['getReportsByDomain', 'site.test', 'user_a']);
+});
 
-// ---------------------------------------------------------------------------
-// Section 1: Auth gate logic (source-verified, logic-traced)
-// ---------------------------------------------------------------------------
-// We cannot re-import modules with different mocks in ESM, so we verify the
-// authorization decision logic directly by extracting and testing the key
-// conditional from each route source.  This establishes that:
-//   - When auth() returns null userId, the route returns 401
-//   - When auth() returns a userId, the route proceeds
-// The source-inspection tests (release1-auth-regression.mjs) verify the
-// guard is in the right position; these tests verify the decision itself.
+// ── 2. /api/report: an arbitrary session_id is never trusted ─────────────────
+test('report: non-owner of a private report with an unvalidated session_id → 403', async () => {
+  viewer = 'someone-else'; validSession = false;
+  const res = await get(reportRoute, '/api/report?slug=abc-123&session_id=anything');
+  assert.equal(res.status, 403);
+  assert.deepEqual(calls.find(c => c[0] === 'isValidPaidStripeSession'), ['isValidPaidStripeSession', 'anything', 'abc-123', 42]);
+  assert.ok(!names().includes('getRecommendationsByReport'), 'no report data read');
+});
 
-{
-  // Simulate the auth guard pattern used in /api/analyze and /api/ask:
-  //   const { userId } = await auth();
-  //   if (!userId) return 401;
-  function simulateAuthGuard(userId) {
-    if (!userId) return { status: 401 };
-    return { status: 200 };
-  }
+test('report: a session validated against Stripe for this report grants read access', async () => {
+  viewer = null; validSession = true;
+  assert.equal((await get(reportRoute, '/api/report?slug=abc-123&session_id=cs_valid')).status, 200);
+});
 
-  // Unauthenticated
-  assert.equal(simulateAuthGuard(null).status, 401,
-    'null userId must produce 401');
-  assert.equal(simulateAuthGuard(undefined).status, 401,
-    'undefined userId must produce 401');
-  assert.equal(simulateAuthGuard('').status, 401,
-    'empty string userId must produce 401');
+test('report: owner reads without any Stripe call', async () => {
+  assert.equal((await get(reportRoute, '/api/report?slug=abc-123&session_id=anything')).status, 200);
+  assert.ok(!names().includes('isValidPaidStripeSession'));
+});
 
-  // Authenticated
-  assert.equal(simulateAuthGuard('user_abc123').status, 200,
-    'valid userId must pass the auth guard');
-
-  console.log('✓ [Auth gate] null/undefined/empty userId → 401; valid userId → proceeds');
-}
-
-// ---------------------------------------------------------------------------
-// Section 2: Stripe session validation logic
-// ---------------------------------------------------------------------------
-// Test the isValidPaidStripeSession logic directly (isolated from HTTP layer).
-
-{
-  // Replicate the validation logic from lib/stripe-session.js
-  function validateStripeSession({ session, reportSlug, reportIntId }) {
-    try {
-      if (!session) return false;
-      if (session.payment_status !== 'paid') return false;
-      if (session.mode !== 'payment') return false;
-      const metaSlug = session.metadata?.reportSlug ?? null;
-      const metaId   = session.metadata?.reportId   ?? null;
-      if (!metaSlug && !metaId) return false;
-      if (metaSlug && metaSlug !== String(reportSlug)) return false;
-      if (metaId   && String(metaId) !== String(reportIntId)) return false;
-      return true;
-    } catch {
-      return false;
+// ── 3. PDF purchase gate ─────────────────────────────────────────────────────
+// The previous copy of this decision returned 402 for an owner without Pro or a
+// session; production returns 403 { purchaseRequired: true } (asserted below).
+for (const [label, setup, qs, status] of [
+  ['owner with Pro', () => { subscription = { status: 'active' }; }, '', 200],
+  ['owner with a validated purchase session', () => { validSession = true; }, '?session_id=cs_valid', 200],
+  ['non-owner with a validated purchase session', () => { viewer = 'buyer'; validSession = true; }, '?session_id=cs_valid', 200],
+  ['webhook-confirmed paid report, anonymous', () => { viewer = null; report.paid = true; }, '', 200],
+  ['non-owner Pro subscriber, no session', () => { viewer = 'pro-other'; subscription = { status: 'active' }; }, '', 403],
+  ['anonymous, no session', () => { viewer = null; }, '', 403],
+  ['owner without Pro or session', () => {}, '', 403],
+  ['owner without Pro, unvalidated session_id', () => { validSession = false; }, '?session_id=anything', 403],
+]) {
+  test(`pdf: ${label} → ${status}`, async () => {
+    setup();
+    const res = await get(pdfRoute, `/api/report/abc-123/pdf${qs}`, { params: { slug: 'abc-123' } });
+    assert.equal(res.status, status);
+    if (status === 403) {
+      assert.equal((await res.json()).purchaseRequired, true);
+      assert.ok(!names().includes('render'), 'nothing rendered');
+    } else {
+      assert.ok(names().includes('render'));
     }
-  }
-
-  const validSession = {
-    payment_status: 'paid',
-    mode: 'payment',
-    metadata: { reportSlug: 'abc-123', reportId: '42' },
-  };
-
-  // Valid session for its own report
-  assert.ok(
-    validateStripeSession({ session: validSession, reportSlug: 'abc-123', reportIntId: 42 }),
-    'valid session with matching slug+id must pass'
-  );
-
-  // Null session
-  assert.ok(
-    !validateStripeSession({ session: null, reportSlug: 'abc-123', reportIntId: 42 }),
-    'null session must fail'
-  );
-
-  // Arbitrary string (old vulnerability: !!sessionId was truthy)
-  assert.ok(
-    !validateStripeSession({ session: 'arbitrary-string', reportSlug: 'abc-123', reportIntId: 42 }),
-    'arbitrary string session must fail (not an object with payment_status)'
-  );
-
-  // Wrong payment_status
-  assert.ok(
-    !validateStripeSession({ session: { ...validSession, payment_status: 'unpaid' }, reportSlug: 'abc-123', reportIntId: 42 }),
-    'unpaid session must fail'
-  );
-
-  // Wrong mode (subscription, not one-time payment)
-  assert.ok(
-    !validateStripeSession({ session: { ...validSession, mode: 'subscription' }, reportSlug: 'abc-123', reportIntId: 42 }),
-    'subscription-mode session must fail'
-  );
-
-  // No metadata
-  assert.ok(
-    !validateStripeSession({ session: { ...validSession, metadata: {} }, reportSlug: 'abc-123', reportIntId: 42 }),
-    'session with no report metadata must fail'
-  );
-
-  // Cross-report: valid session but for a different report slug
-  assert.ok(
-    !validateStripeSession({ session: validSession, reportSlug: 'different-slug', reportIntId: 42 }),
-    'session used for a different report slug must fail'
-  );
-
-  // Cross-report: valid session but for a different report id
-  assert.ok(
-    !validateStripeSession({
-      session: { ...validSession, metadata: { reportId: '99' } },
-      reportSlug: null,
-      reportIntId: 42,
-    }),
-    'session used for a different report id must fail'
-  );
-
-  // Throws inside → returns false
-  assert.ok(
-    !validateStripeSession({ session: { get payment_status() { throw new Error('boom'); } }, reportSlug: 'abc', reportIntId: 1 }),
-    'exception inside validation must return false (fail closed)'
-  );
-
-  console.log('✓ [Stripe session] valid session passes; arbitrary string, wrong status, wrong mode, no metadata, cross-report slug, cross-report id, throws → all fail');
+  });
 }
 
-// ---------------------------------------------------------------------------
-// Section 3: getReportsByDomain userId isolation
-// ---------------------------------------------------------------------------
-// Test the isolation logic independently of a DB connection.
+test('pdf: a non-owner’s Pro subscription is never consulted', async () => {
+  viewer = 'pro-other'; subscription = { status: 'active' };
+  await get(pdfRoute, '/api/report/abc-123/pdf', { params: { slug: 'abc-123' } });
+  assert.ok(!names().includes('getUserSubscription'));
+});
 
-{
-  // Replicate the guard from store.getReportsByDomain
-  function getReportsByDomainGuard(userId) {
-    if (!userId) return []; // fails closed
-    return 'would_query';
-  }
+// ── 4. Ask quota: atomic reservation before the model call ───────────────────
+test('ask: limit reached → 429 ask_limit_reached and no AI call', async () => {
+  reservation = { allowed: false, count: 100, limit: 100 };
+  const res = await askPost({});
+  assert.equal(res.status, 429);
+  const body = await res.json();
+  assert.equal(body.error, 'ask_limit_reached');
+  assert.equal(body.limit, 100);
+  assert.equal(fetches.length, 0);
+});
 
-  assert.deepEqual(getReportsByDomainGuard(null), [],
-    'null userId must return empty array without querying DB');
-  assert.deepEqual(getReportsByDomainGuard(undefined), [],
-    'undefined userId must return empty array');
-  assert.deepEqual(getReportsByDomainGuard(''), [],
-    'empty userId must return empty array');
-  assert.equal(getReportsByDomainGuard('user_x'), 'would_query',
-    'valid userId proceeds to DB query');
+test('ask: the slot is reserved exactly once, before the first model call; no post-success counter write', async () => {
+  const res = await askPost({});
+  assert.equal(res.status, 200);
+  const order = names();
+  assert.equal(order.filter(n => n === 'reserveAskSlot').length, 1);
+  assert.ok(order.indexOf('reserveAskSlot') < order.indexOf('fetch'), 'reserve precedes the Anthropic call');
+  assert.deepEqual(calls.find(c => c[0] === 'reserveAskSlot'), ['reserveAskSlot', 'owner']);
+});
 
-  console.log('✓ [Scan history] getReportsByDomain fails closed without userId; proceeds with valid userId');
+test('ask: cost instrumentation logs tokens and estimate; the API key is never logged', async () => {
+  await askPost({});
+  const line = logs.find(l => l.includes('ai_success'));
+  assert.match(line, /input_tokens=700/);
+  assert.match(line, /output_tokens=90/);
+  assert.match(line, /est_cost_usd_estimate=/);
+  assert.match(line, /quota_slot=consumed/);
+  assert.ok(!logs.some(l => l.includes('sk-test-fake')));
+});
+
+// KI-18 (characterization): when no usable answer is delivered the reserved slot is
+// still consumed — the store has no release path and the route never calls one.
+// D6 (approved): release the reservation when no usable response is delivered.
+// Flip these when Step 2 implements the release.
+// (The failure itself is returned as HTTP 200 with a generic answer and a _debug
+// stage — characterized for KI-17 in ask-api-resilience.)
+test('KI-18 (characterization): every model failing delivers no usable answer and the reserved slot is not released', async () => {
+  anthropic = () => new Response(JSON.stringify({ error: { type: 'overloaded_error' } }), { status: 529 });
+  const body = await (await askPost({})).json();
+  assert.equal(body.answer, 'Something went wrong — please try again.');
+  assert.equal(body._debug.stage, 'all_models_failed');
+  assert.equal(names().filter(n => n === 'reserveAskSlot').length, 1, 'slot reserved');
+  assert.ok(!names().some(n => /release|refund/i.test(n)), 'no release call exists or is made');
+});
+
+test('KI-18 (characterization): an empty model answer is also not refunded', async () => {
+  anthropic = () => Response.json({ model: 'claude-haiku-5-5', stop_reason: 'end_turn', content: [] });
+  const body = await (await askPost({})).json();
+  assert.equal(body._debug.stage, 'all_models_failed');
+  assert.equal(names().filter(n => n === 'reserveAskSlot').length, 1);
+  assert.ok(!names().some(n => /release|refund/i.test(n)));
+});
+
+test('ask: quota DB error fails open (documented behavior) and is logged without blocking the user', async () => {
+  reserveThrows = true;
+  const res = await askPost({});
+  assert.equal(res.status, 200);
+  assert.ok(logs.some(l => l.includes('reserveAskSlot DB error')));
+});
+
+// ── 5. Scan limits ───────────────────────────────────────────────────────────
+for (const [label, sub, count, limit] of [['free plan at 3', null, 3, 3], ['Pro plan at 15', { status: 'active' }, 15, 15]]) {
+  test(`analyze: ${label} → 429 scan_limit_reached before any analyzer`, async () => {
+    subscription = sub; monthly = count;
+    const res = await analyze.POST(json('/api/analyze', { url: 'https://site.test' }));
+    assert.equal(res.status, 429);
+    const body = await res.json();
+    assert.equal(body.error, 'scan_limit_reached');
+    assert.equal(body.limit, limit);
+    assert.ok(!names().includes('tryScanLock') && !names().includes('proxyFetch') && fetches.length === 0);
+  });
 }
 
-// ---------------------------------------------------------------------------
-// Section 4: Atomic quota reservation — concurrent request simulation
-// ---------------------------------------------------------------------------
-// Simulate N concurrent calls to reserveAskSlot against a shared in-memory
-// counter.  Verify that exactly ASK_LIMIT calls are allowed and no more,
-// even when all N requests arrive simultaneously.
-
-{
-  const ASK_LIMIT = 100;
-
-  // In-memory simulation of the atomic INSERT … ON CONFLICT DO UPDATE
-  // RETURNING ask_count that reserveAskSlot uses.
-  let counter = 0;
-  function atomicReserveSlot() {
-    counter += 1; // atomic in single-threaded JS; DB uses row-level locking
-    return { allowed: counter <= ASK_LIMIT, count: counter, limit: ASK_LIMIT };
-  }
-
-  // Simulate 120 concurrent requests
-  const N = 120;
-  const results = Array.from({ length: N }, () => atomicReserveSlot());
-
-  const allowed  = results.filter(r =>  r.allowed).length;
-  const rejected = results.filter(r => !r.allowed).length;
-
-  assert.equal(allowed, ASK_LIMIT,
-    `Exactly ${ASK_LIMIT} requests should be allowed; got ${allowed}`);
-  assert.equal(rejected, N - ASK_LIMIT,
-    `Exactly ${N - ASK_LIMIT} requests should be rejected; got ${rejected}`);
-
-  // The 100th slot gets count=100 (allowed), the 101st gets count=101 (rejected)
-  assert.ok(results[ASK_LIMIT - 1].allowed,  'Request #100 must be allowed');
-  assert.ok(!results[ASK_LIMIT].allowed,     'Request #101 must be rejected');
-
-  console.log(`✓ [Atomic quota] ${allowed}/${N} requests allowed; ${rejected} rejected — no over-count`);
-}
-
-// ---------------------------------------------------------------------------
-// Section 5: Failed calls consume quota (no refund)
-// ---------------------------------------------------------------------------
-// Verify that the slot is consumed before the AI call — a failed AI call
-// still counts against the quota.
-
-{
-  // The ask/route.js flow:
-  //   1. reserveAskSlot(userId)  ← increments and checks (BEFORE AI call)
-  //   2. tryModel(model)         ← AI call (may fail)
-  //   3. return answer           ← NO second counter write
-  //
-  // We verify this by checking the source order (already done in Test 9
-  // of release1-auth-regression.mjs) and by simulating the quota state:
-
-  let slotCount = 0;
-  function simulateReserve(limit) {
-    slotCount += 1;
-    return { allowed: slotCount <= limit, count: slotCount };
-  }
-
-  const LIMIT = 3;
-  slotCount = 0;
-
-  // Request 1: AI succeeds — slot consumed
-  const r1 = simulateReserve(LIMIT);
-  assert.ok(r1.allowed, 'request 1 allowed');
-
-  // Request 2: AI fails — slot is still consumed (no refund)
-  const r2 = simulateReserve(LIMIT);
-  assert.ok(r2.allowed, 'request 2 allowed (even if AI fails, slot consumed)');
-
-  // Request 3: AI fails again — slot consumed
-  const r3 = simulateReserve(LIMIT);
-  assert.ok(r3.allowed, 'request 3 allowed');
-
-  // Request 4: over limit — rejected before AI call
-  const r4 = simulateReserve(LIMIT);
-  assert.ok(!r4.allowed, 'request 4 rejected; limit reached');
-
-  console.log('✓ [Quota] failed AI calls consume quota; limit enforced regardless of AI outcome');
-}
-
-// ---------------------------------------------------------------------------
-// Section 6: Pro PDF authorization logic
-// ---------------------------------------------------------------------------
-// Verify the access decision logic for /api/report/[slug]/pdf.
-
-{
-  // From pdf/route.js (simplified):
-  //   const isOwner = report.user_id === userId;
-  //   const isPro   = !!subscription;
-  //   const isValidSession = await isValidPaidStripeSession(sessionId, slug, id);
-  //   if (!isOwner && !isValidSession) return 403;
-  //   if (isOwner && !isPro && !isValidSession) return 402 (or similar);
-  //   → allow
-
-  function pdfAccessDecision({ reportUserId, userId, isPro, isValidSession }) {
-    const isOwner = reportUserId === userId;
-    if (!isOwner && !isValidSession) return 403;
-    if (isOwner && !isPro && !isValidSession) return 402; // needs Pro or purchase
-    return 200;
-  }
-
-  // Owner + Pro → allowed
-  assert.equal(pdfAccessDecision({ reportUserId: 'u1', userId: 'u1', isPro: true, isValidSession: false }), 200,
-    'Pro subscriber + owner → allowed');
-
-  // Owner + valid purchase session → allowed
-  assert.equal(pdfAccessDecision({ reportUserId: 'u1', userId: 'u1', isPro: false, isValidSession: true }), 200,
-    'Owner + valid purchase session → allowed');
-
-  // Non-owner + valid purchase session → allowed (legitimate single-report buyer)
-  assert.equal(pdfAccessDecision({ reportUserId: 'u1', userId: 'u2', isPro: false, isValidSession: true }), 200,
-    'Non-owner + valid purchase session → allowed');
-
-  // Non-owner + no session → 403
-  assert.equal(pdfAccessDecision({ reportUserId: 'u1', userId: 'u2', isPro: true, isValidSession: false }), 403,
-    'Non-owner without valid session → 403 (Pro subscription doesn\'t grant access to others\' reports)');
-
-  // Unauthenticated (no userId, no session) → 403
-  assert.equal(pdfAccessDecision({ reportUserId: 'u1', userId: null, isPro: false, isValidSession: false }), 403,
-    'Unauthenticated with no session → 403');
-
-  // Owner without Pro, without session → 402
-  assert.equal(pdfAccessDecision({ reportUserId: 'u1', userId: 'u1', isPro: false, isValidSession: false }), 402,
-    'Owner without Pro and without purchase session → upgrade required');
-
-  console.log('✓ [PDF auth] Pro+owner, owner+session, non-owner+session → allowed; non-owner without session, unauthenticated → 403; owner without Pro or session → 402');
-}
-
-// ---------------------------------------------------------------------------
-// Section 7: Cross-user report isolation in DB query contract
-// ---------------------------------------------------------------------------
-// Verify the SQL contract for scan history: user_id must appear as a bind param.
-
-{
-  const storeSource = readFileSync(new URL('../lib/store.js', import.meta.url), 'utf8');
-
-  // The query must include AND user_id = $2 (bound parameter, not interpolated)
-  assert.ok(storeSource.includes('AND user_id = $2'),
-    'getReportsByDomain SQL must filter with bound user_id parameter (not interpolated)');
-
-  // Must not use string interpolation for user_id (injection risk)
-  const dangerousPattern = /WHERE.*user_id.*=.*`.*\$\{/;
-  assert.ok(!dangerousPattern.test(storeSource),
-    'getReportsByDomain must not use template-literal interpolation for user_id');
-
-  console.log('✓ [Cross-user isolation] SQL uses bound parameter $2 for user_id; no string interpolation');
-}
-
-// ---------------------------------------------------------------------------
-// Section 8: reserveAskSlot — SQL ceiling enforcement (source verification)
-// ---------------------------------------------------------------------------
-// Verify that the SQL in reserveAskSlot contains the WHERE clause that prevents
-// the counter from incrementing past ASK_LIMIT.  This is a source-text check,
-// not a live DB test.
-//
-// NOTE: This verifies the SQL text is correctly written.  It does NOT verify
-// that PostgreSQL enforces the ceiling correctly under concurrent writes.
-// A real integration test against a test database would be needed for that.
-
-{
-  const storeSource = readFileSync(new URL('../lib/store.js', import.meta.url), 'utf8');
-
-  // The ON CONFLICT clause must include a WHERE condition on ask_count
-  assert.ok(
-    storeSource.includes('WHERE ask_usage.ask_count < $2'),
-    'reserveAskSlot SQL must include WHERE ask_usage.ask_count < $2 to enforce ceiling atomically'
-  );
-
-  // Must use RETURNING so the route can detect whether the update fired (0 rows = rejected)
-  assert.ok(
-    /INSERT INTO ask_usage[\s\S]*?RETURNING ask_count/.test(storeSource),
-    'reserveAskSlot SQL must use RETURNING ask_count so the caller can detect 0-row result'
-  );
-
-  // The route must check result.rows.length === 0 to detect exhausted quota
-  assert.ok(
-    storeSource.includes('result.rows.length === 0'),
-    'reserveAskSlot must check result.rows.length === 0 to return { allowed: false } when limit is exhausted'
-  );
-
-  // Must not use DEFAULT_RATE or a fallback that bypasses the ceiling check
-  assert.ok(
-    !storeSource.includes('DEFAULT_RATE'),
-    'lib/store.js must not contain DEFAULT_RATE (cost rates belong in lib/ai-cost.js)'
-  );
-
-  // Verify ASK_LIMIT constant is defined
-  assert.ok(
-    /const ASK_LIMIT\s*=\s*\d+/.test(storeSource),
-    'ASK_LIMIT constant must be defined in lib/store.js'
-  );
-
-  console.log('✓ [reserveAskSlot SQL] WHERE ceiling clause present; RETURNING clause present; 0-row rejection check present');
-}
-
-// ---------------------------------------------------------------------------
-// Done
-// ---------------------------------------------------------------------------
-
-console.log('\n✅ All release1-runtime-auth tests passed');
-console.log('   Verified: auth gate logic, Stripe session validation (7 cases), scan-history');
-console.log('             isolation, atomic quota concurrency (120 requests), failed-call');
-console.log('             quota consumption, Pro PDF authorization (6 cases), SQL injection guard,');
-console.log('             reserveAskSlot SQL ceiling enforcement (source verification)');
-console.log('');
-console.log('   LIMITATIONS: Tests use extracted logic, source inspection, and in-memory');
-console.log('   simulation — NOT live Next.js routes, NOT real PostgreSQL, NOT Anthropic API.');
+test('analyze: a Pro user at 3 scans is not held to the free limit (reaches the scan lock)', async () => {
+  subscription = { status: 'active' }; monthly = 3; lockOk = false;
+  const res = await analyze.POST(json('/api/analyze', { url: 'https://site.test' }));
+  assert.equal(res.status, 429);
+  assert.equal((await res.json()).error, 'scan_in_progress', 'stopped by the lock stub, not by the limit');
+  assert.ok(names().includes('tryScanLock'));
+});

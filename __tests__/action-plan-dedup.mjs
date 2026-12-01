@@ -8,52 +8,13 @@
 import assert from 'node:assert/strict';
 import { buildPriorityTasks } from '../lib/priority-tasks.js';
 
-// ─── buildRecMap (local — not exported from priority-tasks; used by store.js) ──
-
-function buildRecMap(recommendations) {
-  const map = {};
-  if (!Array.isArray(recommendations)) return map;
-  for (const rec of recommendations) {
-    if (rec.fingerprint) map[rec.fingerprint] = rec;
-    if (Array.isArray(rec.finding_fingerprints)) {
-      for (const fp of rec.finding_fingerprints) {
-        if (!map[fp]) map[fp] = rec;
-      }
-    }
-  }
-  return map;
-}
-
-// ─── Legacy work-item reconciliation (conservative merge) ────────────────────
-
-// Status conservatism: most work remaining = lowest number = wins
-const STATUS_CONSERVATISM = { in_progress: 0, open: 1, verify: 2, dismissed: 3 };
-
-/**
- * Determine which workItems entry to use for a task.
- * Rec-keyed takes precedence; fall back to ALL supporting finding fingerprints
- * with conservative (least-committed) merge.
- */
-function resolveWorkItem(task, workItems) {
-  // rec-keyed wins
-  if (task._recFingerprint && workItems[task._recFingerprint]) {
-    return workItems[task._recFingerprint];
-  }
-  // legacy fallback: conservative merge (most work remaining wins)
-  if (task._rec && Array.isArray(task._rec.finding_fingerprints)) {
-    let best = null;
-    for (const sfp of task._rec.finding_fingerprints) {
-      const wi = workItems[sfp];
-      if (!wi) continue;
-      if (!best) { best = wi; continue; }
-      const curRank  = STATUS_CONSERVATISM[wi.userStatus]   ?? 99;
-      const bestRank = STATUS_CONSERVATISM[best.userStatus] ?? 99;
-      if (curRank < bestRank) best = wi;
-    }
-    return best;
-  }
-  return null;
-}
+// PRODUCTION helpers (ADR-018). buildRecMap, the work-item key and the legacy
+// work-item merge were inline copies here (KI-25); the merge is now extracted
+// verbatim from ReportClient.js into lib/rec-map.js, and the Guided Fix scope
+// helpers from GuidedFix.js into lib/guided-fix-context.js.
+import { buildRecMap, resolveTaskWorkItem as resolveWorkItem, workItemKey } from '../lib/rec-map.js';
+import { buildAskDrawerContext, guidedFixAskFindingScope } from '../lib/ask-context.js';
+import { guidedFixSelectedFindingFp, guidePlanFocusIssue } from '../lib/guided-fix-context.js';
 
 // ─── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -284,9 +245,8 @@ function rec(fingerprint, title, findings, priority = 'medium') {
   const workItems = {
     'ssl:https_missing': { userStatus: 'verify' },
   };
-  // handleStatusChange uses: issue._recFingerprint || issue.fingerprintId
-  const fp = task._recFingerprint || task.fingerprintId;
-  const wi = workItems[fp] || null;
+  assert.equal(workItemKey(task), 'ssl:https_missing', 'status is stored under the finding fingerprint');
+  const wi = resolveWorkItem(task, workItems);
   assert.equal(wi?.userStatus, 'verify', 'ungrouped task should use fingerprintId for work item lookup');
   console.log('✓ ungrouped task work-item lookup via fingerprintId');
 }
@@ -625,12 +585,7 @@ function rec(fingerprint, title, findings, priority = 'medium') {
 
 // RC2. GuidedFix affected-elements: rec-level context shows all findings
 {
-  // Simulate GuidedFix selectedFp derivation with _isRecLevelContext
-  function deriveSelectedFp(issue) {
-    return issue?._isRecLevelContext
-      ? null
-      : (issue?.fingerprintId || issue?.fingerprint || null);
-  }
+  const deriveSelectedFp = guidedFixSelectedFindingFp; // GuidedFix affected-elements filter
 
   // Action Plan rec-backed task: should produce selectedFp = null → show all findings
   const actionPlanTask = { fingerprintId: 'a11y:images_missing_alt', _isRecLevelContext: true };
@@ -650,11 +605,7 @@ function rec(fingerprint, title, findings, priority = 'medium') {
 
 // RC3. GuidedFix Ask: rec-level context does NOT send findingFingerprintId
 {
-  function guidedFixAskShouldSendFindingFp(issue, rec) {
-    return !issue?._isRecLevelContext
-      && Boolean(issue?.fingerprintId)
-      && issue.fingerprintId !== rec?.fingerprint;
-  }
+  const guidedFixAskShouldSendFindingFp = (issue, rec) => Boolean(guidedFixAskFindingScope(issue, rec));
 
   const rec3 = { fingerprint: 'accessibility-barriers' };
 
@@ -676,9 +627,7 @@ function rec(fingerprint, title, findings, priority = 'medium') {
 
 // RC4. AskCernlyDrawer: rec-level task does NOT set _findingFingerprintId in drawerContext
 {
-  function drawerContextShouldIncludeFindingFp(iss) {
-    return !iss._isRecLevelContext && Boolean(iss.fingerprintId);
-  }
+  const drawerContextShouldIncludeFindingFp = iss => '_findingFingerprintId' in buildAskDrawerContext(iss, null, null, null);
 
   const recTask4 = { fingerprintId: 'a11y:images_missing_alt', _isRecLevelContext: true };
   assert.equal(drawerContextShouldIncludeFindingFp(recTask4), false,
@@ -696,17 +645,7 @@ function rec(fingerprint, title, findings, priority = 'medium') {
 
 // RC5. guide-plan focusIssue: rec-level task omits fingerprintId
 {
-  function buildFocusIssue(issue) {
-    if (!issue) return undefined;
-    return {
-      message:     issue.message     || undefined,
-      description: issue.description || undefined,
-      detail:      issue.detail      || undefined,
-      ...(!issue._isRecLevelContext && issue.fingerprintId
-        ? { fingerprintId: issue.fingerprintId }
-        : {}),
-    };
-  }
+  const buildFocusIssue = guidePlanFocusIssue; // POST /api/guide-plan focusIssue
 
   const recTask5 = { fingerprintId: 'a11y:images_missing_alt', _isRecLevelContext: true, message: 'Fix alt text' };
   const fi5 = buildFocusIssue(recTask5);
@@ -732,9 +671,7 @@ function rec(fingerprint, title, findings, priority = 'medium') {
     _recFingerprint: 'accessibility-barriers',    // work-item key
     _rec: { finding_fingerprints: ['a11y:images_missing_alt', 'seo:images_missing_alt'] },
   };
-  // handleStatusChange uses: issue._recFingerprint || issue.fingerprintId
-  const workItemKey = task9._recFingerprint || task9.fingerprintId;
-  assert.equal(workItemKey, 'accessibility-barriers',
+  assert.equal(workItemKey(task9), 'accessibility-barriers',
     'work-item key must be rec fingerprint, not finding fingerprint');
 
   // Verify: if we store under rec fingerprint, we can retrieve it
