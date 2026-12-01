@@ -21,12 +21,15 @@ mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   reserveAskSlot: async () => record('quota', { allowed: true, count: 1, limit: 100 }),
   ensureGuidanceColumns: async () => record('schema'),
   getGuidancePlan: async () => record('cacheRead', cached),
-  setGuidancePlan: async () => record('cacheWrite'),
+  setGuidancePlanEntry: async () => { record('cacheWrite'); return true; },
+  claimGuidanceGeneration: async () => { record('cacheWrite'); return 'claimed'; },
+  releaseGuidanceGeneration: async () => record('cacheWrite'),
   updateReportAnnotations: async () => { record('annotationsWrite'); if (annotationError) throw Error('mock write failure'); return annotationSaved; },
 } });
 mock.module(new URL('../lib/guidance.js', import.meta.url).href, { namedExports: {
   generateGuidancePlan: async () => record('guidanceAI', { steps: [], planFingerprint: 'fp' }),
   derivePlanFingerprint: () => 'fp',
+  staticGuidancePlan: () => null,
 } });
 mock.module(new URL('../lib/analyzers/vision.js', import.meta.url).href, { namedExports: {
   runVisionAnalysis: async () => record('visionAI', { annotations: [] }),

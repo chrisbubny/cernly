@@ -23,7 +23,6 @@ current behavior. Flip its assertion when the fix lands.
 | KI-9 | P2 | Metric audits (LCP, FCP, Speed Index, interactive, max-potential-fid) become standalone per-finding Action Plan tasks with Guided Fix, although they're outcomes, not fixes. | `scripts/finding-coverage.mjs` |
 | KI-10 | P3 | 25 group prefixes name audits Lighthouse 13.6 doesn't emit in Performance. These are all `lh:` accessibility prefixes plus legacy Performance audits; keep them for historical reports. `image-optimization` has one live prefix. | char. test `architecture-invariants` |
 | KI-11 | P3 | The accessibility score's fallback to `lhData.accessibility` can never fire, because PSI is never asked for the accessibility category. | `architecture-invariants` (Performance-only request) |
-| KI-16 | P2 | **New in Phase 0.** When AI fails for a group rec (timeout, 529, truncation), the static substitute is cached under the current `planFingerprint`. Later requests get it from cache even after AI recovers. So "AI personalisation unavailable" persists per user and report until the rec or prompt version changes. | char. test `guidance-truncation-regression` |
 | KI-18 | P2 | **New in Phase 0.** `/api/ask` reserves an Ask slot before generation and never releases it, so an answer where every model failed (or an empty answer) still consumes allowance. The store has no release path. Guide-plan has no allowance. Approved fix direction: D6 (Step 2 plan). | char. tests `ask-api-resilience`, `release1-runtime-auth` |
 | KI-26 | P1 | **New in Step 1.** Guided Fix progress has never persisted or restored (since Release 1, `29a6b93`). `GuidedFix.js` PATCHes `/api/work-items` with `{ id, guide_progress }`, but the route requires `recFingerprint`, `pageUrl` and `guideProgress` and returns 400 (nothing stored). On reopen, GuidedFix reads `workItem.guide_progress`, but GET returns `guideProgress`, so saved progress is never applied. | char. tests `work-items-progress-contract` (real route + store), browser `guided-fix.spec.mjs` (request body captured; reopen starts at Understand) |
 | KI-27 | P2 | **New in Step 1.** The Action plan status tally (`lib/fix-status.js` `tallyActionPlanStatuses`) looks up work items by the task's finding fingerprint, but rec-backed tasks store status under the rec fingerprint (ADR-009). Their status is tallied as Open while the card itself shows it correctly. Related: the `?rec=` deep link highlights a card only when the value equals the task's finding fingerprint; a group rec fingerprint highlights nothing (no producer of `?rec=` links exists in the app today). | char. tests `milestone1` (KI-27), browser `report-ui.spec.mjs` (`?rec=` current behaviour) |
@@ -31,8 +30,9 @@ current behavior. Flip its assertion when the fix lands.
 **Unconfirmed in production:** which AI failure produces the screenshot state
 (investigations §1.4). Run `npm run test:guidance-live` with the production key, or check
 the `reason` field of the `/api/guide-plan` response. In DigitalOcean Runtime Logs, compare
-`[guidance] ai_success` with `[guidance] using static fallback`. KI-16 means cached static
-plans can outlive an outage.
+`[guidance] ai_success` with `[guidance] using static fallback`. Since Step 2 PR 2 the
+response also carries `aiStatus` and `reasonCode`, and cached fallbacks are retried after a
+cooldown (ADR-024), so a past outage no longer pins standard guidance.
 
 ## Security and logging
 
@@ -52,6 +52,13 @@ returned) was fixed in the same PR by removing the endpoint. Migration
 `000_baseline_schema` now creates everything it did, so `npm run migrate` alone
 initialises a fresh database (production order and steps:
 `docs/runbooks/production-migrations.md`).
+
+KI-35 (found in release visual QA, 2026-11-30; pre-existing on `main`): the standard-guidance
+builder crashed when a recommendation's `evidence` was `null` (`sub()` in
+`lib/static-guidance.js` defaulted only `undefined`), so an AI outage on e.g. `seo-meta`
+produced a 500 instead of standard guidance. Fixed in Step 2 PR 2: placeholders read
+"[not measured in this scan]". Guarded by `guidance-cache-route` (AI outage and DB-failure
+paths on a production-built rec with `evidence: null`).
 
 ## Product and contract discrepancies
 

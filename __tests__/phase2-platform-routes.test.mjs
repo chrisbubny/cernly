@@ -8,7 +8,7 @@ mock.module(new URL('../lib/store.js',import.meta.url).href,{namedExports:{
   getReport:async()=>structuredClone(report),getReportBySlug:async()=>structuredClone(report),
   getRecommendationsByReport:async()=>[rec],reserveAskSlot:async()=>({allowed:true}),
   ensureGuidanceColumns:async()=>{},getGuidancePlan:async()=>cached,
-  setGuidancePlan:async(a,b,c,plans)=>{save=plans},
+  setGuidancePlanEntry:async(a,b,c,key,entry)=>{save={...(save||{}),[key]:entry};return true},claimGuidanceGeneration:async()=>true,releaseGuidanceGeneration:async()=>{},
 }});
 const ask=await import('../app/api/ask/route.js');
 const guide=await import('../app/api/guide-plan/route.js');

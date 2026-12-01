@@ -10,7 +10,7 @@
  * fail it. It now calls the real POST handler (Clerk, access, store and the
  * Anthropic transport mocked) and observes:
  *   - the request completes (a TDZ regression throws → 500 / rejection),
- *   - the persona cache key actually written (setGuidancePlan map key),
+ *   - the persona cache key actually written (setGuidancePlanEntry key),
  *   - the sanitised focus fields actually sent in the model prompt.
  *
  * Intended behavior preserved (scenarios 1–6 of the original):
@@ -31,7 +31,8 @@ mock.module(new URL('../lib/report-access.js', import.meta.url).href, { namedExp
 } });
 mock.module(new URL('../lib/store.js', import.meta.url).href, { namedExports: {
   ensureGuidanceColumns: async () => {}, getGuidancePlan: async () => null,
-  setGuidancePlan: async (fp, uid, rid, map) => { saved.push(map); },
+  setGuidancePlanEntry: async (fp, uid, rid, key, entry) => { saved.push({ [key]: entry }); return true; },
+  claimGuidanceGeneration: async () => true, releaseGuidanceGeneration: async () => {},
   getRecommendationsByReport: async () => structuredClone(recs),
 } });
 const { buildBaseRecommendations } = await import('../lib/recommendations.js');

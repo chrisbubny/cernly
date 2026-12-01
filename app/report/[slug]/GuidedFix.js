@@ -826,6 +826,8 @@ export default function GuidedFix({
         persona,
         ...(!detectedPlatform && localUserPlatform ? { userPlatform: localUserPlatform } : {}),
         ...(issue ? { focusIssue: guidePlanFocusIssue(issue) } : {}),
+        // Explicit user retry: the server may skip the fallback cooldown (lib/guidance-cache.js).
+        retry: true,
       }),
     })
       .then(r => r.ok ? r.json() : { _httpError: r.status })
@@ -1545,6 +1547,16 @@ export default function GuidedFix({
                         <span style={{ display:'block', marginTop:6, fontSize:10,
                           color:TEXT_TERTIARY, fontWeight:600 }}>
                           Evidence-based guidance • AI personalisation unavailable
+                          {plan.aiStatus === 'failed' && (
+                            <>
+                              {' • '}
+                              <button onClick={retryPlan}
+                                style={{ background:'none', border:'none', padding:0, color:PURPLE,
+                                  fontSize:10, fontWeight:700, cursor:'pointer', fontFamily:FONT }}>
+                                Try personalising again
+                              </button>
+                            </>
+                          )}
                         </span>
                       )}
                       {plan.planSource === 'ai' && (

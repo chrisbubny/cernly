@@ -50,7 +50,7 @@ mock.module(new URL('../../lib/report-access.js', import.meta.url).href, { named
   authorizeReport: async () => ({ report: { id: 9, slug: 's', url: 'https://site.test/', userId: 'u1', seoData: null } }),
 } });
 mock.module(new URL('../../lib/store.js', import.meta.url).href, { namedExports: {
-  ensureGuidanceColumns: async () => {}, getGuidancePlan: async () => null, setGuidancePlan: async () => {},
+  ensureGuidanceColumns: async () => {}, getGuidancePlan: async () => null, setGuidancePlanEntry: async () => true, claimGuidanceGeneration: async () => true, releaseGuidanceGeneration: async () => {},
   getRecommendationsByReport: async () => stored,
 } });
 

@@ -166,8 +166,10 @@ await test('guide-plan route passes report.id (integer PK) to both cache functio
   const code = await src('app/api/guide-plan/route.js');
   assert.ok(/getGuidancePlan\([^)]*report\.id[^)]*\)/.test(code),
     'getGuidancePlan called with report.id');
-  assert.ok(/setGuidancePlan\([^)]*report\.id[^)]*\)/.test(code),
-    'setGuidancePlan called with report.id');
+  // Writes go through setGuidancePlanEntry/claim/release with cacheArgs (PR 2).
+  assert.ok(/const cacheArgs = \[recFingerprint, userId, report\.id, personaKey\]/.test(code),
+    'cache write/lease arguments use report.id');
+  assert.ok(/setGuidancePlanEntry\(\.\.\.cacheArgs/.test(code), 'setGuidancePlanEntry called with cacheArgs');
 });
 
 // ─── 4. compareRecommendations — suffix-mismatch fix ─────────────────────────

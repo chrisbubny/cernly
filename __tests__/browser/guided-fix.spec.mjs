@@ -95,6 +95,48 @@ test('Retry re-requests guidance for the selected persona', async ({ page }) => 
   expect(calls.guidePlan.at(-1).persona).toBe('cms-admin');
 });
 
+// ── Step 2 PR 2 (KI-16): retryable standard guidance ─────────────────────────
+const failedStatic = (b, route) => ok(route, { plan: { ...plan('static', b).plan, aiStatus: 'failed', reasonCode: 'transient:api_529' },
+  persona: b.persona, aiStatus: 'failed', reasonCode: 'transient:api_529', retryable: true });
+
+test('the first request for a plan is not a user retry', async ({ page }) => {
+  const { calls } = await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)) });
+  await toFixStep(page, 'Developer');
+  expect(calls.guidePlan.every(c => !('retry' in c))).toBe(true);
+});
+
+test('standard guidance after an AI failure offers "Try personalising again", which sends retry: true', async ({ page }) => {
+  const { calls } = await openReport(page, { guidePlan: failedStatic });
+  const drawer = await toFixStep(page, 'Developer');
+  await expect(drawer.getByText('Preload the hero image').first()).toBeVisible();     // usable guidance shown
+  const again = drawer.getByRole('button', { name: 'Try personalising again' });
+  await expect(again).toBeVisible();
+  const n = calls.guidePlan.length;
+  await again.click();
+  await expect.poll(() => calls.guidePlan.length).toBe(n + 1);
+  expect(calls.guidePlan.at(-1)).toMatchObject({ persona: 'developer', retry: true });
+});
+
+test('no retry offer on personalised guidance or on legacy standard guidance without a failure marker', async ({ page }) => {
+  await openReport(page, { guidePlan: (b, route) => ok(route, plan('ai', b)) });
+  let drawer = await toFixStep(page, 'Developer');
+  await expect(drawer.getByText('AI-personalised guidance')).toBeVisible();
+  await expect(drawer.getByRole('button', { name: 'Try personalising again' })).toHaveCount(0);
+  await page.reload();
+  await openReport(page, { guidePlan: (b, route) => ok(route, plan('static', b)) });
+  drawer = await toFixStep(page, 'Developer');
+  await expect(drawer.getByText(/AI personalisation unavailable/)).toBeVisible();
+  await expect(drawer.getByRole('button', { name: 'Try personalising again' })).toHaveCount(0);
+});
+
+test('Retry on a bare fallback sends retry: true', async ({ page }) => {
+  const { calls } = await openReport(page, { guidePlan: bareFallback('api_529') });
+  const drawer = await toFixStep(page);
+  await drawer.getByRole('button', { name: /Retry/ }).click();
+  await expect.poll(() => calls.guidePlan.length).toBeGreaterThan(1);
+  expect(calls.guidePlan.at(-1).retry).toBe(true);
+});
+
 test('KI-6 (characterization): fallback actions show titles but not their detail text', async ({ page }) => {
   await openReport(page, { guidePlan: (b, route) => ok(route, { plan: null, fallback: true, reason: 'timeout', persona: b.persona,
     actions: [{ title: 'Preload the LCP image', detail: 'DETAIL-TEXT-FROM-SCANNER' }] }) });
