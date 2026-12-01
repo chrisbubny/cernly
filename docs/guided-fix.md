@@ -29,16 +29,23 @@ included.
 
 `STEPS` are Understand → Prepare (choose role) → Fix → Verify.
 
-- **Progress — intended:** stored in `work_items.guide_progress` (`step`, `role`,
-  `completedSteps`) via `PATCH /api/work-items`, and restored on mount.
-- **Progress — actual (KI-26, P1):** never stored and never restored, since Release 1.
-  - `GuidedFix.js` sends `{ id, guide_progress }`. `/api/work-items` PATCH requires
-    `recFingerprint`, `pageUrl` and `guideProgress`, so it returns 400 and writes nothing.
-  - GET returns each item as `guideProgress`; `GuidedFix.js` reads `workItem.guide_progress`,
-    so even stored progress would be ignored and the drawer opens at Understand.
-  - Pinned by `work-items-progress-contract.test.mjs` (the real route and store) and
-    `guided-fix.spec.mjs` (the body the browser sends; reopen starts at Understand).
-    The fix needs approval: it changes a persisted contract.
+- **Progress (KI-26 fixed, Step 2 PR 4).** Contract in `lib/guide-progress.js`:
+  - **Save:** `PATCH /api/work-items { recFingerprint: rec.fingerprint, pageUrl: report.url,
+    guideProgress: { step, role, completedSteps } }`. The route keeps only well-formed fields
+    (400 when none) and upserts the caller's own work item for that rec and page scope
+    (ADR-009; scope from `deriveWorkItemScopeKey`), merging JSONB. The first save works even
+    before a work item exists and marks it `in_progress` (a later save keeps `verify`).
+  - **When:** on role choice, step navigation and step completion. Saves run one at a time,
+    each sending the latest full snapshot.
+  - **Restore:** from `workItems[rec.fingerprint].guideProgress` (GET shape) on open, or when
+    the work items arrive after the drawer opened — never over choices already made.
+  - **After a save** the parent's work-item map is updated (`onWorkItemUpdate`), so reopening
+    in the same session restores without a refetch.
+  - **Failed or rejected saves** show "Your progress couldn't be saved…" with **Retry save**;
+    nothing is presented as saved.
+  - Tests: `work-items-progress-contract`, `guide-progress-db` (real PostgreSQL: merge,
+    concurrency, recs, page scoping, ownership, fresh session), browser `guided-fix.spec.mjs`
+    (save body, reopen, refresh, new browser context, independent recs, failed/rejected saves).
   - Completed-step IDs that aren't in the current plan are discarded.
   - Step IDs are `deriveStepId(groupKey, title)`, so they're stable while titles are stable.
 - **`canContinue()`** blocks only Prepare until a role is selected. **Discrepancy (KI-4):**

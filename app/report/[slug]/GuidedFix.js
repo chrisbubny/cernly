@@ -19,6 +19,7 @@ import AskMarkdown from './AskMarkdown';
 import { KNOWN_PLATFORMS } from '@/lib/platform';
 import { guidedFixAskFindingScope, askHistory, interpretAskResponse } from '@/lib/ask-context';
 import { guidedFixSelectedFindingFp, guidePlanFocusIssue } from '@/lib/guided-fix-context';
+import { buildGuideProgressPatch, readGuideProgress } from '@/lib/guide-progress';
 
 // ---------------------------------------------------------------------------
 // Design tokens — light theme
@@ -656,6 +657,7 @@ export default function GuidedFix({
   reportIntegerId,   // integer PK of the current report — needed for verify prevReportId
   pageUrl,
   workItem,
+  onWorkItemUpdate,  // (workItem) => void — parent keeps its work-item map current after a save
   onClose,
   onStatusChange,
   onRescan,          // handleRescan(verifyFp) from ReportClient — triggers scan + navigate + verify
@@ -709,14 +711,20 @@ export default function GuidedFix({
   // Populated by onFixElement and consumed by the useEffect below.
   const pendingAutoSendRef = useRef(null);
 
-  // ── restore persisted progress ────────────────────────────────────────────
+  // ── restore persisted progress (KI-26 fix; lib/guide-progress.js) ──────────
+  // Applied once: on mount, or when the work items arrive after the drawer opened —
+  // but never over choices the user has already made in this session.
+  const progressRestoredRef = useRef(false);
+  const userTouchedRef = useRef(false);
   useEffect(() => {
-    const progress = workItem?.guide_progress;
+    if (progressRestoredRef.current || userTouchedRef.current) return;
+    const progress = readGuideProgress(workItem);
     if (!progress) return;
+    progressRestoredRef.current = true;
     if (progress.step != null)           setCurrentStep(progress.step);
     if (progress.role)                   setSelectedRole(progress.role);
     if (progress.completedSteps?.length) setCompletedSteps(progress.completedSteps);
-  }, []);  // eslint-disable-line react-hooks/exhaustive-deps
+  }, [workItem]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Fetch guidance plan — fires on mount and whenever persona changes ───────
   // We eagerly fetch with 'owner' on mount so the plan is often already loading
@@ -777,19 +785,41 @@ export default function GuidedFix({
   // Re-run when persona changes (selectedRole) or the rec/report changes
   }, [selectedRole, rec?.fingerprint, reportId, applyPlan]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── persist progress ───────────────────────────────────────────────────────
-  const persistProgress = useCallback(async (updates) => {
-    if (!workItem?.id) return;
-    const current = workItem?.guide_progress || {};
-    const next = { ...current, ...updates };
-    try {
-      await fetch('/api/work-items', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: workItem.id, guide_progress: next }),
-      });
-    } catch {}
-  }, [workItem?.id, workItem?.guide_progress]);
+  // ── persist progress (KI-26 fix) ───────────────────────────────────────────
+  // PATCH /api/work-items { recFingerprint, pageUrl, guideProgress } — the server upserts
+  // the caller's own work item for this rec and page scope, so the first save works
+  // even before any work item exists. Saves run one at a time and each sends the
+  // latest full snapshot, so an older save can never land after a newer one.
+  // A rejected or failed save is shown (with Retry); it is never treated as saved.
+  const latestProgressRef = useRef(null);
+  const saveChainRef = useRef(Promise.resolve());
+  const [progressSave, setProgressSave] = useState('idle'); // idle | saving | saved | failed
+  const persistProgress = useCallback((updates) => {
+    userTouchedRef.current = true;
+    latestProgressRef.current = { ...(latestProgressRef.current || readGuideProgress(workItem) || {}), ...updates };
+    const run = async () => {
+      const body = buildGuideProgressPatch({ recFingerprint: rec?.fingerprint, pageUrl, progress: latestProgressRef.current });
+      if (!body) { setProgressSave('failed'); return; }
+      setProgressSave('saving');
+      try {
+        const res = await fetch('/api/work-items', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.workItem) throw new Error(`save rejected (${res.status})`);
+        setProgressSave('saved');
+        if (onWorkItemUpdate) onWorkItemUpdate(data.workItem);
+      } catch (e) {
+        console.warn('[GuidedFix] progress not saved:', e.message);
+        setProgressSave('failed');
+      }
+    };
+    saveChainRef.current = saveChainRef.current.then(run, run);
+    return saveChainRef.current;
+  }, [rec?.fingerprint, pageUrl, workItem, onWorkItemUpdate]);
+  const retryProgressSave = useCallback(() => persistProgress({}), [persistProgress]);
 
   const goTo = useCallback((idx) => {
     setCurrentStep(idx);
@@ -1423,7 +1453,7 @@ export default function GuidedFix({
                     key={role.id}
                     role={role}
                     selected={selectedRole}
-                    onClick={setSelectedRole}
+                    onClick={id => { userTouchedRef.current = true; setSelectedRole(id); persistProgress({ role: id }); }}
                   />
                 ))}
               </div>
@@ -1803,6 +1833,19 @@ export default function GuidedFix({
           )}
         </div>
 
+        {/* ── Progress not saved (KI-26): a failed save is never shown as saved ── */}
+        {progressSave === 'failed' && (
+          <div role="status" style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:8,
+            padding:'8px 20px', background:'#fff8ee', borderTop:`1px solid ${BORDER}`,
+            fontSize:12, color:'#7a4a00', flexShrink:0 }}>
+            <span>Your progress couldn&apos;t be saved. It will be lost if you close this guide.</span>
+            <button onClick={retryProgressSave}
+              style={{ background:'none', border:'none', color:PURPLE, fontSize:12, fontWeight:700,
+                cursor:'pointer', fontFamily:FONT, flexShrink:0 }}>
+              Retry save
+            </button>
+          </div>
+        )}
         {/* ── FOOTER: Back / Continue ─────────────────────────────────────── */}
         <div style={{
           padding:'14px 20px',

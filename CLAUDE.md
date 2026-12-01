@@ -275,7 +275,7 @@ Shadows: `shadow-glow-teal`, `shadow-glow-purple`, `shadow-card`
 - **Database-backed tests** (`npm test -- --with-db`, local PostgreSQL only) are a release requirement for persistence, quota, caching, concurrency and schema changes (§7).
 - Do not claim tests passed unless they were executed; report the harness summary line.
 
-**Browser-covered (fixtures, not production):** Action Plan chip → rec-level Ask context (`recFingerprint`, no `findingFingerprintId` — ADR-008; finding-level scope applies to the Guided Fix inline Ask opened from a Findings row); Guided Fix initialization per persona; availability states and the Verify gating defect (KI-4); progress persistence (fails — KI-26); verification banner; Ask drawer.
+**Browser-covered (fixtures, not production):** Action Plan chip → rec-level Ask context (`recFingerprint`, no `findingFingerprintId` — ADR-008; finding-level scope applies to the Guided Fix inline Ask opened from a Findings row); Guided Fix initialization per persona; availability states and the Verify gating defect (KI-4); progress save/restore across reopen, refresh and a new session (KI-26 fixed); Ask failures and Retry (D8); verification banner; Ask drawer.
 **Still needing coverage:** an evidence-specific Ask answer from the live model; scan → report end to end; auth gate and free-plan scan limit in a running server.
 
 ---

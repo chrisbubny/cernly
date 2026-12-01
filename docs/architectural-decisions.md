@@ -102,8 +102,9 @@ Status: **Active** (in force) · **Accepted** (approved, not yet implemented) ·
   conservatively and never deleted.
 - **Modules:** `app/api/work-items`, `ReportClient.js`, `lib/rec-map.js` (`workItemKey`,
   `resolveTaskWorkItem`), `lib/store.js`.
-- **Enforced by:** `action-plan-dedup.mjs`. Not honoured by the Action plan tally (KI-27) or
-  by Guided Fix progress writes (KI-26).
+- **Enforced by:** `action-plan-dedup.mjs`, `lib/__tests__/milestone1` (the tally resolves
+  status with the cards' `resolveTaskWorkItem`; KI-27 fixed), `guide-progress-db` (Guided Fix
+  progress is stored on the rec-keyed work item; KI-26 fixed).
 
 ### ADR-010 — Lighthouse insight severity · Revised 2026-11-29
 `4dd4a54` 2026-11-05.
