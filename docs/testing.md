@@ -38,9 +38,9 @@ is broken or fixed. The decision behind it is ADR-018.
 `npm test` does not run browser tests. Its summary ends with a `NOT RUN here: N browser spec
 files` line on every run, so a node-only pass is never mistaken for full coverage.
 
-**Baseline (2026-11-29, Step 1 branch):**
-- `npm test`: 62 files · 61 pass · 1 known fail (KI-23) · 0 new fail · 0 unexpected pass · Node 22.23.4
-- `npm run test:browser`: 30 tests · 30 passed · 0 failed · 0 skipped · Playwright 1.63.0 / Chromium
+**Baseline (2026-11-29, D2 branch):**
+- `npm test`: 63 files · 63 pass · 0 known fail · 0 new fail · 0 unexpected pass · Node 22.23.4
+- `npm run test:browser`: 33 tests · 33 passed · 0 failed · 0 skipped · Playwright 1.63.0 / Chromium
 
 ## Rules for tests
 
@@ -112,7 +112,7 @@ passed. It also fails when zero tests are collected.
 |---|---|
 | `smoke.spec.mjs` | The fixture report renders with no page errors and no unhandled API call |
 | `guided-fix.spec.mjs` | Reproduction of the reported LCP-breakdown Fix-step state via Findings and via Action plan; KI-4 (Continue enabled; HTTP 500, network error and unrecognised body show the same message); AI vs static labels; Retry; KI-6; persona initialization (owner, CMS admin, developer); KI-26 progress PATCH body and no restore; Action plan chip rec-level Ask scope (ADR-008); inline Ask finding scope |
-| `report-ui.spec.mjs` | Verification result banner (`?verify=` request body, partially resolved / still detected, Fix remaining → Action plan, suppressed on Progress); Ask drawer expand/collapse width and labels; `?rec=` deep link; Overview next-best-step impact text (why_it_matters → what_we_found → explanation; assessment-linked rec, KI-22 path; never `actions[0].detail`) |
+| `report-ui.spec.mjs` | Verification result banner (`?verify=` request body, partially resolved / still detected, Fix remaining → Action plan, suppressed on Progress); Ask drawer expand/collapse width and labels; `?rec=` deep link; Overview next-best-step impact text (why_it_matters → what_we_found → explanation; assessment-linked rec, KI-22 path; never `actions[0].detail`); coverage-limitations copy and the nothing-assessed state (D2) |
 
 **Writing a browser test.** Use `openReport` and assert on what a user sees or sends.
 Characterization tests follow rule 5. Don't assert on inline style values except where the
@@ -128,7 +128,7 @@ style *is* the state (the tab bar marks the active tab only by `font-weight: 800
 | Guided Fix / guidance | `guide-plan-regression`, `guidance-truncation-regression`, `guidance-generate-regression`, `guidance-runtime`, `guided-fix-evidence-regression`, `guided-fix-rec-identity` (+ structural guards), `static-guidance-evidence`, `p3-p4-regressions`, `work-items-progress-contract` (KI-26), `investigations/lcp-breakdown-repro` (characterization) · browser: `guided-fix` |
 | Ask | `ask-api-resilience`, `chip-context-regression`, `phase2-evidence-ask`, `image-delivery-chip-regression`, `implementation-pass1` (prompt order), `release1-runtime-auth` (quota, KI-18) · browser: `guided-fix`, `report-ui` (drawer) |
 | Access / auth / verification | `phase1-access`, `phase1-verification`, `verify-derive-status`, `phase1-store`, `release1-auth-regression` (Stripe session, SQL isolation, quota ceiling, cost logging), `release1-runtime-auth` (route gates, PDF/report purchase, scan limits), `http-migration-endpoints-removed` (no HTTP schema endpoints, DDL in routes or literal route secrets; migrations 000/005 — KI-30, KI-34) · DB: `migrate-db` (runner initialises a fresh database and upgrades a production-shaped one to the identical structure; lock timeout) · browser: `report-ui` (verification banner) |
-| Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection`, `ai-summary-token-budget` |
+| Summary / assessment / platform / vision / dependency | `phase2-*`, `ai-pipeline-regression`, `platform-detection`, `ai-summary-token-budget`, `coverage-copy` (D2), `lib/__tests__/stage2` · PDF: `pdf-render-parity` · browser: `report-ui` (Coverage limitations) |
 | PDF | `pdf-phase1`, `pdf-phase3-fixes`, `pdf-render-parity`, `pdf-route-evidence` |
 | Tooling | `diagnose-guidance-script.test.mjs` · browser harness: `__tests__/browser/` (`npm run test:browser`) |
 | Real DB (opt-in) | `ask-quota-integration` |

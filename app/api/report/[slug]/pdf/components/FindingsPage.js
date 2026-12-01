@@ -29,6 +29,7 @@ import {
   catAccent,
 } from './styles.js';
 import { buildPriorityTasks } from '../../../../../../lib/priority-tasks.js';
+import { noCategoryCompleted } from '../../../../../../lib/coverage-copy.js';
 import { buildEvidence } from '../evidence.js';
 
 // Canonical category display order and normalization
@@ -204,8 +205,10 @@ export default function FindingsPage({ report, pageSize }) {
   const { issues = [], recommendations = [], scores = {}, url } = report;
   const domain = getDomain(url);
 
-  // Build Action Plan task index: recFingerprint → task number (1-based)
-  const tasks = buildPriorityTasks(issues, recommendations);
+  // Build Action Plan task index: recFingerprint → task number (1-based). When no
+  // category completed the Action Plan is unavailable (ActionPlanPage), so findings
+  // carry no "Action Plan #n" references to tasks that are not printed.
+  const tasks = noCategoryCompleted(report.auditStatuses) ? [] : buildPriorityTasks(issues, recommendations);
   const taskIndex = new Map();
   tasks.forEach((task, idx) => {
     if (task._recFingerprint) taskIndex.set(task._recFingerprint, idx + 1);

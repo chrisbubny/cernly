@@ -1,7 +1,7 @@
 # Phase 1 implementation plan
 
-Status: **Step 1 implemented on branch `docs/architecture-guidance-investigation`, awaiting
-review (not merged, not deployed). Step 2 is a plan awaiting approval
+Status: **Step 1 approved (branch `docs/architecture-guidance-investigation`, not merged).
+Step 2 approved as five reviewable changes: D2 → PR 1 → PR 2 → PR 3 → KI-26/27. Step 2 is a plan awaiting approval
 ([step2-ai-reliability-plan.md](step2-ai-reliability-plan.md)). Later steps are approved in
 principle only.** Revised 2026-11-29 after the owner's review of Phase 0, which moved
 browser testing and AI reliability forward.
@@ -37,14 +37,14 @@ classification table before it is wired into production.
 | # | Decision | Outcome |
 |---|---|---|
 | D1 | Vision for signed-in viewers of public reports | **Owner-only retained.** ADR-013 revised; `phase1-access` asserts the 403 (Step 1) |
-| D2 | Coverage-limitations copy | **Pending owner copy review.** Exact wording below; `stage2` assertions unchanged (KI-23) |
+| D2 | Coverage-limitations copy | **Decided: revised wording** with canonical labels; nothing-assessed scans not presented as assessments. Implemented on `fix/d2-coverage-copy` (ADR-023); lifecycle questions in KI-29 |
 | D3 | `phase2-dependency` target | **Approved.** Asserts the `request-chain` group rec; evidence assertions kept (Step 1) |
 | D4 | Playwright | **Approved.** `@playwright/test` 1.63.0 dev dependency; `npm run test:browser` (Step 1) |
 | D5 | LCP resource discovery | **Approved in principle:** narrow `lcp-resource-priority` group, guidance dependent on the actual LCP element and the failed checklist items |
 | D6 | Ask allowance on failure | **Approved:** release when no usable response is delivered; atomic, idempotent, safe under concurrency and retries. Plan: Step 2 §3 |
-| D7 | Live guidance diagnostics | **Pending** (owner investigating). Tunes Step 2 §1.4 |
-| D8 | `/api/ask` failure status code | New, Step 2 §2.1 |
-| D9 | Retry legacy cached static plans once | New, Step 2 §1.3 |
+| D7 | Live guidance diagnostics | **Pending.** Cooldown defaults are provisional; production AI personalization is not verified |
+| D8 | `/api/ask` failure status code | **Approved:** 503 for temporary AI failures; correct codes elsewhere; frontend Retry; failed generations never stored or sent as answers |
+| D9 | Retry legacy cached static plans once | **Approved:** controlled retry, usable standard guidance kept, no concurrent duplicate generation |
 
 ## Step 1 — Testing foundation · implemented, awaiting review
 

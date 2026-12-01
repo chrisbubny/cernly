@@ -202,6 +202,28 @@ Phase 0, 2026-11-29; extended in Step 1 (browser tests).
 - **Enforced by:** the harnesses themselves (registry self-check and the browser skip/not-run
   failure modes verified on 2026-11-29).
 
+### ADR-023 — Coverage copy is shared; nothing assessed is never an assessment · Active
+Owner decision D2, 2026-11-29.
+- **Decision:** One module, `lib/coverage-copy.js`, owns the category labels (Performance, SEO,
+  Security, Accessibility) and the limitations sentences used by the assessment
+  (`buildCoverageSummary`), the deterministic summary fallback, the report overview banner, the
+  score-tile notice and the PDF cover. When no category completes, no AI summary or assessment
+  is generated and every consumer shows "None of the four assessment categories could be
+  completed…". A stored assessment on such a report (older scans) is not displayed. Reports
+  without per-category statuses are never treated as "nothing assessed".
+- **Action Plan amendment (owner, 2026-11-30):** when `noCategoryCompleted()` is true the
+  Action Plan is **unavailable**, in the report and the PDF alike: no "Action plan is ready"
+  banner, no task-count badge, no "No critical issues found", no stored recommendations, no
+  next-step sequence, no "Action Plan #n" references on PDF findings and no finding-based Ask
+  suggestions. The unavailable state explains that
+  insufficient data was collected and offers the existing Re-scan entry point (PDF: "Run a new
+  scan"). Partial scans and reports without statuses keep their Action Plan unchanged.
+- **Not decided here:** whether such scans are saved or counted (KI-29).
+- **Modules:** `lib/coverage-copy.js`, `lib/analyzers/ai.js`, `ReportClient.js`, PDF `CoverPage.js`,
+  `ActionPlanPage.js`, `NextStepsPage.js`, `FindingsPage.js` (cross-references only).
+- **Enforced by:** `coverage-copy.test.mjs`, `lib/__tests__/stage2`, `pdf-render-parity`,
+  browser `report-ui.spec.mjs` (Coverage limitations).
+
 ### ADR-019 — Finding catalog: severity separate from remediation eligibility · Accepted (Phase 1)
 Owner review 2026-11-29.
 - **Decision:**
